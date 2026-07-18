@@ -1,5 +1,5 @@
 # Exact, Python 3.9- and 3.14-compatible CI quality tools.
-coverage==7.10.7
+coverage==7.15.2
 mypy==1.17.1
 ruff==0.12.11
 shellcheck-py==0.10.0.1
