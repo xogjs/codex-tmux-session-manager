@@ -1,0 +1,2140 @@
+"""Integration tests for the installer and uninstaller.
+
+All commands run with a temporary HOME, CODEX_HOME, configuration directory,
+and shell rc file.  The one tmux test uses a separate ``-L`` socket, so it
+cannot inspect or alter a developer's tmux server.
+"""
+
+from __future__ import annotations
+
+import json
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from unittest import mock
+
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+SCRIPTS = REPOSITORY / "skills" / "setup-codex-tmux-sessions" / "scripts"
+INSTALL = SCRIPTS / "install.py"
+UNINSTALL = SCRIPTS / "uninstall.py"
+
+
+class InstallerTestMixin:
+    """Exercise installation without using a real home, Codex, or tmux socket."""
+
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory(
+            prefix="codex-tmux-installer-test-"
+        )
+        self.root = Path(self.temporary_directory.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.codex_home = self.root / "codex-home"
+        self.bin_dir = self.root / "bin"
+        self.config_dir = self.root / "config"
+        self.rc_path = self.root / "shellrc"
+        self.fake_codex = self.root / "official-codex"
+        self._write_executable(self.fake_codex, "#!/bin/sh\nexit 0\n")
+        self.real_tmux = shutil.which("tmux")
+        if self.real_tmux is None:
+            self.tmux = self.root / "fake-tmux"
+            self._write_executable(self.tmux, "#!/bin/sh\nprintf 'tmux 3.4\\n'\n")
+        else:
+            self.tmux = Path(self.real_tmux)
+        self.environment = {
+            "HOME": str(self.home),
+            "CODEX_HOME": str(self.codex_home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "SHELL": "/bin/zsh",
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "TMUX": "",
+        }
+        if "COVERAGE_PROCESS_CONFIG" in os.environ:
+            self.environment["COVERAGE_PROCESS_CONFIG"] = os.environ[
+                "COVERAGE_PROCESS_CONFIG"
+            ]
+
+    def tearDown(self) -> None:
+        self.temporary_directory.cleanup()
+
+    @staticmethod
+    def _write_executable(path: Path, content: str) -> None:
+        path.write_text(content, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def installer_arguments(self, *extra: str) -> list[str]:
+        return [
+            "--codex-bin",
+            str(self.fake_codex),
+            "--tmux-bin",
+            str(self.tmux),
+            "--shell-rc",
+            str(self.rc_path),
+            "--bin-dir",
+            str(self.bin_dir),
+            "--config-dir",
+            str(self.config_dir),
+            *extra,
+        ]
+
+    def run_install(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(INSTALL), *self.installer_arguments(*extra)],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+
+    def run_uninstall(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(UNINSTALL),
+                "--codex-home",
+                str(self.codex_home),
+                "--shell-rc",
+                str(self.rc_path),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--config-dir",
+                str(self.config_dir),
+                *extra,
+            ],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+
+    def install(self, *extra: str) -> None:
+        result = self.run_install(*extra)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def config(self) -> dict[str, object]:
+        return json.loads((self.config_dir / "config.json").read_text(encoding="utf-8"))
+
+    def _make_legacy_install(self, omit_codex_home: bool = False) -> None:
+        """Convert a current install into the supported generic-marker image."""
+        self.install("--alias-codex")
+        config_path = self.config_dir / "config.json"
+        config = self.config()
+        manager_id = str(config["manager_id"])
+        for key in (
+            "bin_dir",
+            "shell_rc",
+            "account_identity",
+            "installer_schema_version",
+            "artifact_hashes",
+            "skill_tree_sha256",
+            "codex_binary",
+            "python_binary",
+            "shell_rc_block_format",
+            "shell_rc_backup_sha256",
+            "shell_rc_created",
+        ):
+            config.pop(key, None)
+        if omit_codex_home:
+            config.pop("codex_home", None)
+        replacements = {
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-manager", manager_id
+            ): "# codex-tmux-session-manager: managed-manager",
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-shim", manager_id
+            ): "# codex-tmux-session-manager: managed-shim",
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-launcher", manager_id
+            ): "# codex-tmux-session-manager: managed-launcher",
+            "# >>> codex-tmux-session-manager:{} >>>".format(
+                manager_id
+            ): "# >>> codex-tmux-session-manager >>>",
+            "# <<< codex-tmux-session-manager:{} <<<".format(
+                manager_id
+            ): "# <<< codex-tmux-session-manager <<<",
+        }
+        for path in (
+            self.config_dir / "codex_tmux.py",
+            self.config_dir / "codex_launcher.sh",
+            self.bin_dir / "codex-tmux",
+            self.bin_dir / "codex-cli",
+            self.rc_path,
+        ):
+            text = path.read_text(encoding="utf-8")
+            for old, new in replacements.items():
+                text = text.replace(old, new)
+            if omit_codex_home and path.name in {
+                "codex_launcher.sh",
+                "codex-cli",
+            }:
+                text = (
+                    "\n".join(
+                        line
+                        for line in text.splitlines()
+                        if not line.startswith("export CODEX_HOME=")
+                    )
+                    + "\n"
+                )
+            path.write_text(text, encoding="utf-8")
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    def _owned_snapshot(self) -> dict[Path, tuple[bytes, int]]:
+        paths = [
+            self.config_dir / "config.json",
+            self.config_dir / "codex_tmux.py",
+            self.config_dir / "codex_launcher.sh",
+            self.bin_dir / "codex-tmux",
+            self.bin_dir / "codex-cli",
+            self.rc_path,
+            self.rc_path.with_name(
+                self.rc_path.name + ".codex-tmux-session-manager.bak"
+            ),
+        ]
+        return {
+            path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+            for path in paths
+            if path.is_file()
+        }
+
+    def _test_dry_run_writes_nothing(self) -> None:
+        result = self.run_install("--dry-run", "--alias-codex", "--install-skill")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would write config", result.stdout)
+        self.assertFalse(self.bin_dir.exists())
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.codex_home.exists())
+        self.assertFalse(self.rc_path.exists())
+
+    def _test_default_install_leaves_official_codex_and_rc_unchanged(self) -> None:
+        official_before = self.fake_codex.read_bytes()
+        self.rc_path.write_text("export KEEP_THIS=1\n", encoding="utf-8")
+
+        self.install()
+
+        self.assertEqual(self.fake_codex.read_bytes(), official_before)
+        self.assertEqual(
+            self.rc_path.read_text(encoding="utf-8"), "export KEEP_THIS=1\n"
+        )
+        self.assertFalse((self.bin_dir / "codex-cli").exists())
+        self.assertIn(
+            'alias_codex": false', (self.config_dir / "config.json").read_text()
+        )
+        self.assertTrue((self.bin_dir / "codex-tmux").is_file())
+
+    def _test_custom_config_path_permissions_and_pinned_launcher(self) -> None:
+        custom_config = self.root / "a path" / "custom-config"
+        pinned_home = self.root / "pinned codex home"
+        args = [
+            "--config-dir",
+            str(custom_config),
+            "--codex-home",
+            str(pinned_home),
+        ]
+        # Replace the default config option in the helper arguments with the exact path.
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL),
+                "--codex-bin",
+                str(self.fake_codex),
+                "--tmux-bin",
+                str(self.tmux),
+                "--shell-rc",
+                str(self.rc_path),
+                "--bin-dir",
+                str(self.bin_dir),
+                *args,
+            ],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        config_path = custom_config / "config.json"
+        self.assertTrue(config_path.is_file())
+        self.assertFalse(self.config_dir.exists())
+        self.assertEqual(stat.S_IMODE(custom_config.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o600)
+        launcher = (custom_config / "codex_launcher.sh").read_text(encoding="utf-8")
+        shim = (self.bin_dir / "codex-tmux").read_text(encoding="utf-8")
+        pinned_home = pinned_home.resolve()
+        config = json.loads(config_path.read_text())
+        self.assertIn("export CODEX_HOME='{}'".format(pinned_home), launcher)
+        self.assertTrue(launcher.startswith("#!/bin/sh\n"))
+        self.assertTrue(shim.startswith("#!/bin/sh\n"))
+        self.assertNotIn("exec python3 ", shim)
+        self.assertEqual(config["codex_home"], str(pinned_home))
+        self.assertEqual(config["python_binary"], str(Path(sys.executable).resolve()))
+        self.assertIn("exec '{}' ".format(config["python_binary"]), shim)
+
+    def _test_reinstall_preserves_manager_identity_and_settings(self) -> None:
+        default_directory = self.root / "project"
+        default_directory.mkdir(exist_ok=True)
+        self.install(
+            "--session-prefix",
+            "account_one",
+            "--default-dir",
+            str(default_directory),
+        )
+        original = self.config()
+        old_v2 = dict(original)
+        old_v2.pop("python_binary")
+        (self.config_dir / "config.json").write_text(
+            json.dumps(old_v2), encoding="utf-8"
+        )
+
+        self.install()
+        updated = self.config()
+
+        self.assertEqual(updated["manager_id"], original["manager_id"])
+        self.assertEqual(updated["session_prefix"], "account_one")
+        self.assertEqual(updated["default_directory"], str(default_directory.resolve()))
+        self.assertEqual(updated["codex_home"], str(self.codex_home.resolve()))
+        self.assertEqual(updated["python_binary"], str(Path(sys.executable).resolve()))
+
+    def _test_multiple_accounts_remain_isolated_and_cannot_share_alias_rc(self) -> None:
+        def install_account(
+            name: str, shell_rc: Path, force_alias: bool = False
+        ) -> subprocess.CompletedProcess[str]:
+            account_root = self.root / name
+            command = [
+                sys.executable,
+                str(INSTALL),
+                "--codex-bin",
+                str(self.fake_codex),
+                "--tmux-bin",
+                str(self.tmux),
+                "--config-dir",
+                str(account_root / "config"),
+                "--bin-dir",
+                str(account_root / "bin"),
+                "--codex-home",
+                str(account_root / "codex-home"),
+                "--shell-rc",
+                str(shell_rc),
+                "--session-prefix",
+                name.replace("-", "_"),
+                "--alias-codex",
+            ]
+            if force_alias:
+                command.append("--force-alias")
+            return subprocess.run(
+                command,
+                env=self.environment,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=45,
+            )
+
+        first_root = self.root / "account-one"
+        second_root = self.root / "account-two"
+        first_rc = first_root / "zshrc"
+        second_rc = second_root / "zshrc"
+        first = install_account("account-one", first_rc)
+        second = install_account("account-two", second_rc)
+
+        self.assertEqual(first.returncode, 0, first.stderr or first.stdout)
+        self.assertEqual(second.returncode, 0, second.stderr or second.stdout)
+        first_config = json.loads(
+            (first_root / "config" / "config.json").read_text(encoding="utf-8")
+        )
+        second_config = json.loads(
+            (second_root / "config" / "config.json").read_text(encoding="utf-8")
+        )
+        for key in ("bin_dir", "codex_home", "shell_rc"):
+            self.assertNotEqual(first_config[key], second_config[key])
+        self.assertNotEqual(
+            first_config["session_prefix"], second_config["session_prefix"]
+        )
+
+        first_before = {
+            path: path.read_bytes()
+            for path in (
+                first_root / "config" / "config.json",
+                first_root / "bin" / "codex-tmux",
+                first_root / "bin" / "codex-cli",
+                first_rc,
+            )
+        }
+        shared_rc_attempt = install_account("account-three", first_rc, force_alias=True)
+
+        self.assertNotEqual(shared_rc_attempt.returncode, 0)
+        self.assertIn("another manager's alias block", shared_rc_attempt.stderr)
+        self.assertFalse((self.root / "account-three" / "config").exists())
+        self.assertEqual(
+            {path: path.read_bytes() for path in first_before}, first_before
+        )
+
+    def _test_alias_is_idempotent_and_no_alias_removes_only_managed_block(self) -> None:
+        original_rc = b"export KEEP_THIS=1\n\n# preserve trailing blanks\n\n"
+        self.rc_path.write_bytes(original_rc)
+        self.rc_path.chmod(0o640)
+        original_mode = stat.S_IMODE(self.rc_path.stat().st_mode)
+
+        self.install("--alias-codex")
+        enabled = self.rc_path.read_bytes()
+        backup = self.rc_path.with_name(
+            self.rc_path.name + ".codex-tmux-session-manager.bak"
+        )
+        self.assertTrue(enabled.startswith(original_rc))
+        self.assertIn(b"alias codex=", enabled)
+        self.assertIn(b"# >>> codex-tmux-session-manager:", enabled)
+        self.assertEqual(backup.read_bytes(), original_rc)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.rc_path.stat().st_mode), original_mode)
+        self.assertTrue((self.bin_dir / "codex-cli").is_file())
+
+        self.install("--alias-codex")
+        self.assertEqual(self.rc_path.read_bytes(), enabled)
+
+        self.install("--no-alias-codex")
+        self.assertEqual(self.rc_path.read_bytes(), original_rc)
+        self.assertEqual(stat.S_IMODE(self.rc_path.stat().st_mode), original_mode)
+        self.assertFalse((self.bin_dir / "codex-cli").exists())
+        self.assertFalse(backup.exists())
+
+        self.install("--alias-codex")
+        removed = self.run_uninstall()
+        self.assertEqual(removed.returncode, 0, removed.stderr or removed.stdout)
+        self.assertEqual(self.rc_path.read_bytes(), original_rc)
+        self.assertFalse(backup.exists())
+
+        # A complete uninstall must not leave an owned fixed-name backup that
+        # would block a later opt-in alias install.
+        self.install("--alias-codex")
+        self.assertEqual(backup.read_bytes(), original_rc)
+
+    def _test_managed_alias_block_operations_preserve_exact_shell_bytes(self) -> None:
+        spec = importlib.util.spec_from_file_location("installer_rc_text", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        block = installer.managed_block(self.bin_dir, "manager-id")
+        legacy = installer.legacy_managed_block(self.bin_dir)
+        prefix = b"export KEEP=1\r\n\r\n"
+        suffix = b"# preserve this exactly\r\n\r\n"
+
+        self.assertEqual(
+            installer.updated_rc_bytes(prefix + legacy + suffix, block, legacy, True),
+            prefix + block + suffix,
+        )
+        self.assertEqual(
+            installer.updated_rc_bytes(prefix + block + suffix, block, legacy, True),
+            prefix + block + suffix,
+        )
+        self.assertEqual(
+            installer.updated_rc_bytes(
+                prefix + block + block + suffix, block, legacy, False
+            ),
+            prefix + block + suffix,
+        )
+        self.assertEqual(
+            installer.updated_rc_bytes(prefix, block, legacy, True), prefix + block
+        )
+        no_newline = b"export KEEP=1"
+        installed = installer.updated_rc_bytes(no_newline, block, legacy, True)
+        self.assertEqual(
+            installer.updated_rc_bytes(installed, block, legacy, False), no_newline
+        )
+
+    def _test_tmux_version_requirement_accepts_suffixed_modern_versions(self) -> None:
+        old_tmux = self.root / "tmux-2.5"
+        self._write_executable(old_tmux, "#!/bin/sh\nprintf 'tmux 2.5\\n'\n")
+        rejected = self.run_install("--tmux-bin", str(old_tmux))
+
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("tmux >= 2.6 is required", rejected.stderr)
+        self.assertFalse(self.config_dir.exists())
+
+        for name, output in (
+            ("tmux-3.4a", "tmux 3.4a"),
+            ("tmux-3.6-rc", "tmux 3.6-rc"),
+            ("tmux-3.6-rc2", "tmux 3.6-rc2"),
+            ("tmux-next-3.6", "tmux next-3.6"),
+        ):
+            with self.subTest(output=output):
+                modern_tmux = self.root / name
+                self._write_executable(
+                    modern_tmux, "#!/bin/sh\nprintf '{}\\n'\n".format(output)
+                )
+                accepted = self.run_install("--tmux-bin", str(modern_tmux))
+                self.assertEqual(
+                    accepted.returncode, 0, accepted.stderr or accepted.stdout
+                )
+                removed = self.run_uninstall()
+                self.assertEqual(
+                    removed.returncode, 0, removed.stderr or removed.stdout
+                )
+
+        for index, output in enumerate(
+            (
+                "tmux next-3.6a",
+                "tmux 3.6-evil",
+                "tmux 3.6.1",
+                "tmux next-3",
+                "tmux 3.6 trailing",
+            )
+        ):
+            with self.subTest(rejected=output):
+                malformed = self.root / "tmux-malformed-{}".format(index)
+                self._write_executable(
+                    malformed, "#!/bin/sh\nprintf '{}\\n'\n".format(output)
+                )
+                rejected = self.run_install("--tmux-bin", str(malformed))
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("could not parse tmux version", rejected.stderr)
+                self.assertFalse((self.config_dir / "config.json").exists())
+
+    def _test_fresh_alias_refuses_unowned_backup_before_mutation(self) -> None:
+        original_rc = b"export KEEP=1\r\n"
+        foreign_backup = b"unrelated backup\x00bytes\n"
+        self.rc_path.write_bytes(original_rc)
+        backup = self.rc_path.with_name(
+            self.rc_path.name + ".codex-tmux-session-manager.bak"
+        )
+        backup.write_bytes(foreign_backup)
+        backup.chmod(0o640)
+        before_mode = stat.S_IMODE(backup.stat().st_mode)
+
+        for extra in ((), ("--force", "--force-alias")):
+            with self.subTest(extra=extra):
+                result = self.run_install("--alias-codex", *extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unowned shell startup backup collision", result.stderr)
+                self.assertEqual(self.rc_path.read_bytes(), original_rc)
+                self.assertEqual(backup.read_bytes(), foreign_backup)
+                self.assertEqual(stat.S_IMODE(backup.stat().st_mode), before_mode)
+                self.assertFalse(self.config_dir.exists())
+                self.assertFalse(self.bin_dir.exists())
+
+    def _test_rc_lifecycle_preserves_crlf_and_missing_trailing_newline(self) -> None:
+        for original in (
+            b"export KEEP=1\r\n# preserve CRLF\r\n",
+            b"export KEEP=1\r\n# preserve CRLF without a final newline",
+            b"export KEEP=1",
+        ):
+            with self.subTest(original=original):
+                self.rc_path.write_bytes(original)
+                self.rc_path.chmod(0o640)
+                self.install("--alias-codex")
+                backup = self.rc_path.with_name(
+                    self.rc_path.name + ".codex-tmux-session-manager.bak"
+                )
+                self.assertEqual(backup.read_bytes(), original)
+                removed = self.run_uninstall()
+                self.assertEqual(
+                    removed.returncode, 0, removed.stderr or removed.stdout
+                )
+                self.assertEqual(self.rc_path.read_bytes(), original)
+                self.assertEqual(stat.S_IMODE(self.rc_path.stat().st_mode), 0o640)
+                self.assertFalse(backup.exists())
+
+    def _test_absent_and_empty_rc_lifecycles_remain_distinct(self) -> None:
+        dry_install = self.run_install("--dry-run", "--alias-codex")
+        self.assertEqual(dry_install.returncode, 0, dry_install.stderr)
+        self.assertFalse(self.rc_path.exists())
+
+        self.install("--alias-codex")
+        self.assertTrue(bool(self.config()["shell_rc_created"]))
+        self.assertEqual(stat.S_IMODE(self.rc_path.stat().st_mode), 0o600)
+        dry_remove = self.run_uninstall("--dry-run")
+        self.assertEqual(dry_remove.returncode, 0, dry_remove.stderr)
+        self.assertIn("would remove installer-created shell startup", dry_remove.stdout)
+        self.assertTrue(self.rc_path.exists())
+        removed = self.run_uninstall()
+        self.assertEqual(removed.returncode, 0, removed.stderr or removed.stdout)
+        self.assertFalse(self.rc_path.exists())
+
+        self.rc_path.write_bytes(b"")
+        self.rc_path.chmod(0o640)
+        self.install("--alias-codex")
+        self.assertFalse(bool(self.config()["shell_rc_created"]))
+        removed = self.run_uninstall()
+        self.assertEqual(removed.returncode, 0, removed.stderr or removed.stdout)
+        self.assertTrue(self.rc_path.is_file())
+        self.assertEqual(self.rc_path.read_bytes(), b"")
+        self.assertEqual(stat.S_IMODE(self.rc_path.stat().st_mode), 0o640)
+
+    def _test_no_alias_rejects_non_file_rc_before_mutation(self) -> None:
+        self.rc_path.mkdir()
+        marker = self.rc_path / "keep"
+        marker.write_bytes(b"preserve")
+
+        result = self.run_install("--no-alias-codex")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("shell startup path is not a regular file", result.stderr)
+        self.assertEqual(marker.read_bytes(), b"preserve")
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.bin_dir.exists())
+
+    def _test_alias_disabled_older_v2_uninstall_ignores_directory_rc(self) -> None:
+        self.install("--no-alias-codex")
+        config_path = self.config_dir / "config.json"
+        config = self.config()
+        config.pop("shell_rc_block_format", None)
+        config.pop("shell_rc_created", None)
+        config.pop("python_binary", None)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        self.rc_path.mkdir()
+        sentinel = self.rc_path / "keep"
+        sentinel.write_bytes(b"foreign directory content\n")
+
+        removed = self.run_uninstall()
+
+        self.assertEqual(removed.returncode, 0, removed.stderr or removed.stdout)
+        self.assertEqual(sentinel.read_bytes(), b"foreign directory content\n")
+        self.assertFalse(config_path.exists())
+        self.assertFalse((self.bin_dir / "codex-tmux").exists())
+
+    def _test_rejects_overlapping_managed_paths_before_mutation(self) -> None:
+        shell_rc_overlap = self.run_install(
+            "--shell-rc", str(self.bin_dir / "codex-tmux")
+        )
+
+        self.assertNotEqual(shell_rc_overlap.returncode, 0)
+        self.assertIn("managed paths overlap", shell_rc_overlap.stderr)
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.bin_dir.exists())
+
+        skill_destination_config = (
+            self.codex_home / "skills" / "setup-codex-tmux-sessions" / "state"
+        )
+        skill_overlap = self.run_install(
+            "--config-dir", str(skill_destination_config), "--install-skill"
+        )
+
+        self.assertNotEqual(skill_overlap.returncode, 0)
+        self.assertIn("managed paths overlap", skill_overlap.stderr)
+        self.assertFalse(self.codex_home.exists())
+
+    def _test_overlapping_v2_and_legacy_manifests_fail_closed(self) -> None:
+        self.install()
+        config_path = self.config_dir / "config.json"
+        config = self.config()
+        config["codex_home"] = str(self.config_dir)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        before_v2 = self._owned_snapshot()
+        v2_environment = dict(self.environment, CODEX_HOME=str(self.config_dir))
+        v2 = subprocess.run(
+            [sys.executable, str(INSTALL), *self.installer_arguments()],
+            env=v2_environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+
+        self.assertNotEqual(v2.returncode, 0)
+        self.assertIn("managed paths overlap", v2.stderr)
+        self.assertEqual(self._owned_snapshot(), before_v2)
+
+        config.pop("installer_schema_version")
+        for key in (
+            "bin_dir",
+            "shell_rc",
+            "account_identity",
+            "artifact_hashes",
+            "codex_binary",
+            "python_binary",
+            "shell_rc_block_format",
+            "shell_rc_backup_sha256",
+            "shell_rc_created",
+        ):
+            config.pop(key, None)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        before_legacy = self._owned_snapshot()
+        legacy = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL),
+                *self.installer_arguments("--codex-home", str(self.config_dir)),
+            ],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertIn("managed paths overlap", legacy.stderr)
+        self.assertEqual(self._owned_snapshot(), before_legacy)
+
+    def _test_refuses_unrecognized_targets_aliases_and_symlinks(self) -> None:
+        self.bin_dir.mkdir()
+        collision = self.bin_dir / "codex-tmux"
+        collision.write_text("user command\n", encoding="utf-8")
+        result = self.run_install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to replace unrecognized file", result.stderr)
+        self.assertEqual(collision.read_text(encoding="utf-8"), "user command\n")
+
+        collision.unlink()
+        self.rc_path.write_text("alias codex='user-codex'\n", encoding="utf-8")
+        result = self.run_install("--alias-codex")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already defines codex", result.stderr)
+        self.assertEqual(
+            self.rc_path.read_text(encoding="utf-8"), "alias codex='user-codex'\n"
+        )
+
+        self.rc_path.unlink()
+        self.config_dir.mkdir()
+        target = self.root / "config-target"
+        target.write_text("{}", encoding="utf-8")
+        (self.config_dir / "config.json").symlink_to(target)
+        result = self.run_install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing symlink in config path", result.stderr)
+        self.assertTrue((self.config_dir / "config.json").is_symlink())
+
+    def _test_refuses_shell_rc_symlink_and_codex_cli_self_loop(self) -> None:
+        rc_target = self.root / "real-zshrc"
+        rc_target.write_text("export KEEP=1\n", encoding="utf-8")
+        self.rc_path.symlink_to(rc_target)
+        result = self.run_install("--alias-codex")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing symlink in shell startup file path", result.stderr)
+        self.assertTrue(self.rc_path.is_symlink())
+        self.assertEqual(rc_target.read_text(encoding="utf-8"), "export KEEP=1\n")
+
+        self.rc_path.unlink()
+        self.bin_dir.mkdir(exist_ok=True)
+        recursive_launcher = self.bin_dir / "codex-cli"
+        self._write_executable(recursive_launcher, "#!/bin/sh\nexit 0\n")
+        result = self.run_install(
+            "--alias-codex", "--codex-bin", str(recursive_launcher)
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not this manager", result.stderr)
+
+    def _test_xdg_default_and_existing_codex_home_are_preserved(self) -> None:
+        xdg_root = self.root / "xdg config"
+        old_codex_home = self.root / "old account home"
+        environment = dict(self.environment)
+        environment.pop("CODEX_HOME", None)
+        environment["XDG_CONFIG_HOME"] = str(xdg_root)
+        base = [
+            sys.executable,
+            str(INSTALL),
+            "--codex-bin",
+            str(self.fake_codex),
+            "--tmux-bin",
+            str(self.tmux),
+            "--shell-rc",
+            str(self.rc_path),
+            "--bin-dir",
+            str(self.bin_dir),
+        ]
+        first = subprocess.run(
+            base
+            + [
+                "--codex-home",
+                str(old_codex_home),
+                "--install-skill",
+            ],
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(first.returncode, 0, first.stderr or first.stdout)
+        config_path = xdg_root / "codex-tmux" / "config.json"
+        self.assertTrue(config_path.is_file())
+        installed_skill = (
+            old_codex_home / "skills" / "setup-codex-tmux-sessions" / "SKILL.md"
+        )
+        self.assertTrue(installed_skill.is_file())
+
+        second = subprocess.run(
+            base + ["--install-skill"],
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(second.returncode, 0, second.stderr or second.stdout)
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        self.assertEqual(config["codex_home"], str(old_codex_home.resolve()))
+        self.assertTrue(installed_skill.is_file())
+        self.assertFalse((self.home / ".codex" / "skills").exists())
+
+    def _test_failed_requested_session_stop_aborts_uninstall(self) -> None:
+        self.install()
+        failing_tmux = self.root / "tmux-permission-error"
+        self._write_executable(
+            failing_tmux,
+            "#!/bin/sh\necho 'permission denied opening tmux socket' >&2\nexit 1\n",
+        )
+        config_path = self.config_dir / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["tmux_binary"] = str(failing_tmux)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        result = self.run_uninstall("--stop-sessions")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("uninstall was aborted", result.stderr)
+        self.assertTrue((self.bin_dir / "codex-tmux").is_file())
+        self.assertTrue((self.config_dir / "codex_tmux.py").is_file())
+        self.assertTrue((self.config_dir / "codex_launcher.sh").is_file())
+
+    def _test_uninstall_refuses_modified_expected_artifacts_before_mutation(
+        self,
+    ) -> None:
+        self.install("--alias-codex")
+        user_launcher = self.bin_dir / "codex-cli"
+        user_launcher.write_text("my unrelated launcher\n", encoding="utf-8")
+        rc_before = self.rc_path.read_text(encoding="utf-8")
+
+        dry_run = self.run_uninstall("--dry-run")
+        self.assertNotEqual(dry_run.returncode, 0)
+        self.assertTrue((self.bin_dir / "codex-tmux").exists())
+        self.assertTrue((self.config_dir / "codex_tmux.py").exists())
+        self.assertEqual(self.rc_path.read_text(encoding="utf-8"), rc_before)
+
+        result = self.run_uninstall()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.bin_dir / "codex-tmux").exists())
+        self.assertTrue((self.config_dir / "codex_tmux.py").exists())
+        self.assertTrue((self.config_dir / "codex_launcher.sh").exists())
+        self.assertEqual(
+            user_launcher.read_text(encoding="utf-8"), "my unrelated launcher\n"
+        )
+        self.assertTrue((self.config_dir / "config.json").exists())
+        self.assertEqual(self.rc_path.read_text(encoding="utf-8"), rc_before)
+
+    def _test_deprecated_uninstall_cleanup_flags_remain_compatible(self) -> None:
+        self.install("--install-skill")
+        skill = self.codex_home / "skills" / "setup-codex-tmux-sessions"
+        self.assertTrue((skill / ".codex-tmux-session-manager-installed").is_file())
+
+        result = self.run_uninstall("--purge", "--remove-skill")
+
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse((self.config_dir / "config.json").exists())
+        self.assertFalse(skill.exists())
+
+    def _test_default_uninstall_removes_config_and_allows_clean_reinstall(self) -> None:
+        self.install("--install-skill")
+        skill = self.codex_home / "skills" / "setup-codex-tmux-sessions"
+
+        result = self.run_uninstall()
+
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse((self.config_dir / "config.json").exists())
+        self.assertFalse(skill.exists())
+
+        self.install("--install-skill")
+        self.assertTrue((skill / ".codex-tmux-session-manager-installed").is_file())
+
+    def _test_refuses_parent_symlinks_for_install_and_uninstall(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        linked_parent = self.root / "linked-parent"
+        linked_parent.symlink_to(outside, target_is_directory=True)
+
+        result = self.run_install("--bin-dir", str(linked_parent / "bin"))
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing symlink", result.stderr)
+        self.assertFalse((outside / "bin").exists())
+
+        self.install()
+        moved_bin = outside / "installed-bin"
+        self.bin_dir.rename(moved_bin)
+        self.bin_dir.symlink_to(moved_bin, target_is_directory=True)
+
+        result = self.run_uninstall()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing symlink", result.stderr)
+        self.assertTrue((moved_bin / "codex-tmux").is_file())
+
+    def _test_refuses_replaceable_destination_directory(self) -> None:
+        self.bin_dir.mkdir()
+        self.bin_dir.chmod(0o777)
+
+        result = self.run_install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("writable by another account", result.stderr)
+        self.assertFalse((self.bin_dir / "codex-tmux").exists())
+
+    def _test_uninstall_uses_configured_paths_and_scoped_markers(self) -> None:
+        self.install("--alias-codex", "--install-skill")
+        foreign_bin = self.root / "foreign-bin"
+        foreign_bin.mkdir()
+        foreign_launcher = foreign_bin / "codex-tmux"
+        foreign_launcher.write_text(
+            "# codex-tmux-session-manager: managed-shim\n", encoding="utf-8"
+        )
+        foreign_home = self.root / "foreign-home"
+        foreign_skill = foreign_home / "skills" / "setup-codex-tmux-sessions"
+        foreign_skill.mkdir(parents=True)
+        (foreign_skill / ".codex-tmux-session-manager-installed").write_text(
+            "codex-tmux-session-manager\n", encoding="utf-8"
+        )
+
+        wrong_bin = self.run_uninstall("--bin-dir", str(foreign_bin))
+        wrong_home = self.run_uninstall(
+            "--remove-skill", "--codex-home", str(foreign_home)
+        )
+
+        self.assertNotEqual(wrong_bin.returncode, 0)
+        self.assertIn("conflicts with installer-owned bin_dir", wrong_bin.stderr)
+        self.assertTrue(foreign_launcher.exists())
+        self.assertNotEqual(wrong_home.returncode, 0)
+        self.assertIn("conflicts with installer-owned CODEX_HOME", wrong_home.stderr)
+        self.assertTrue(foreign_skill.exists())
+
+        manager_id = str(self.config()["manager_id"])
+        other_block = (
+            "# >>> codex-tmux-session-manager:other-manager >>>\n"
+            "alias codex='other'\n"
+            "# <<< codex-tmux-session-manager:other-manager <<<\n"
+        )
+        with self.rc_path.open("a", encoding="utf-8") as handle:
+            handle.write(other_block)
+        result = self.run_uninstall()
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn(other_block, self.rc_path.read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "{}:{}".format("# >>> codex-tmux-session-manager", manager_id),
+            self.rc_path.read_text(encoding="utf-8"),
+        )
+
+    def _test_v1_nonrelease_image_is_not_trusted_for_migration(self) -> None:
+        self.install("--alias-codex")
+        config_path = self.config_dir / "config.json"
+        config = self.config()
+        manager_id = str(config["manager_id"])
+        config["schema_version"] = 1
+        for key in (
+            "bin_dir",
+            "shell_rc",
+            "account_identity",
+            "installer_schema_version",
+            "artifact_hashes",
+            "skill_tree_sha256",
+            "codex_binary",
+            "python_binary",
+            "shell_rc_block_format",
+            "shell_rc_backup_sha256",
+            "shell_rc_created",
+        ):
+            config.pop(key, None)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        replacements = {
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-manager", manager_id
+            ): "# codex-tmux-session-manager: managed-manager",
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-shim", manager_id
+            ): "# codex-tmux-session-manager: managed-shim",
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-launcher", manager_id
+            ): "# codex-tmux-session-manager: managed-launcher",
+            "# >>> codex-tmux-session-manager:{} >>>".format(
+                manager_id
+            ): "# >>> codex-tmux-session-manager >>>",
+            "# <<< codex-tmux-session-manager:{} <<<".format(
+                manager_id
+            ): "# <<< codex-tmux-session-manager <<<",
+        }
+        for path in (
+            self.config_dir / "codex_tmux.py",
+            self.config_dir / "codex_launcher.sh",
+            self.bin_dir / "codex-tmux",
+            self.bin_dir / "codex-cli",
+            self.rc_path,
+        ):
+            text = path.read_text(encoding="utf-8")
+            for old, new in replacements.items():
+                text = text.replace(old, new)
+            path.write_text(text, encoding="utf-8")
+        before = self._owned_snapshot()
+        result = self.run_install("--alias-codex")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("legacy install", result.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_v1_default_launcher_shape_is_not_enough_without_release_digest(
+        self,
+    ) -> None:
+        self._make_legacy_install(omit_codex_home=True)
+        launcher = self.config_dir / "codex_launcher.sh"
+        self.assertNotIn("export CODEX_HOME=", launcher.read_text(encoding="utf-8"))
+        before = self._owned_snapshot()
+
+        result = self.run_install("--alias-codex")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("legacy install", result.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_v1_tampered_manager_refuses_before_mutation_even_with_force(self) -> None:
+        self._make_legacy_install()
+        data_path = self.config_dir / "codex_tmux.py"
+        original = data_path.read_bytes()
+        data_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        before = self._owned_snapshot()
+
+        result = self.run_install("--alias-codex", "--force", "--force-alias")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("legacy install", result.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_v2_manifest_tampering_refuses_before_update_writes(self) -> None:
+        self.install("--alias-codex", "--install-skill")
+        config_path = self.config_dir / "config.json"
+        original_config = self.config()
+        config = dict(original_config)
+        config.pop("account_identity")
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        before = self._owned_snapshot()
+
+        malformed = self.run_install("--force", "--alias-codex", "--install-skill")
+
+        self.assertNotEqual(malformed.returncode, 0)
+        self.assertIn("malformed schema v2", malformed.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+        config = dict(original_config)
+        config["managed_by"] = "foreign-manager"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        before = self._owned_snapshot()
+
+        wrong_owner = self.run_install("--force", "--alias-codex", "--install-skill")
+
+        self.assertNotEqual(wrong_owner.returncode, 0)
+        self.assertIn("malformed schema v2", wrong_owner.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+        malformed_hash_manifests: list[dict[str, object]] = []
+        missing_hashes = json.loads(json.dumps(original_config))
+        missing_hashes.pop("artifact_hashes")
+        malformed_hash_manifests.append(missing_hashes)
+        missing_hash_key = json.loads(json.dumps(original_config))
+        missing_hash_key["artifact_hashes"].pop("manager")
+        malformed_hash_manifests.append(missing_hash_key)
+        invalid_hash = json.loads(json.dumps(original_config))
+        invalid_hash["artifact_hashes"]["manager"] = "0" * 63
+        malformed_hash_manifests.append(invalid_hash)
+        boolean_schema = json.loads(json.dumps(original_config))
+        boolean_schema["schema_version"] = True
+        malformed_hash_manifests.append(boolean_schema)
+        boolean_uid = json.loads(json.dumps(original_config))
+        boolean_uid["account_identity"]["uid"] = True
+        malformed_hash_manifests.append(boolean_uid)
+        for malformed_hashes in malformed_hash_manifests:
+            with self.subTest(artifact_hashes=malformed_hashes.get("artifact_hashes")):
+                config_path.write_text(json.dumps(malformed_hashes), encoding="utf-8")
+                before = self._owned_snapshot()
+
+                malformed = self.run_install(
+                    "--force", "--alias-codex", "--install-skill"
+                )
+
+                self.assertNotEqual(malformed.returncode, 0)
+                self.assertIn("malformed schema v2", malformed.stderr)
+                self.assertEqual(self._owned_snapshot(), before)
+
+        config_path.write_text(json.dumps(original_config), encoding="utf-8")
+        shim_path = self.bin_dir / "codex-tmux"
+        original_shim = shim_path.read_bytes()
+        shim_path.write_bytes(original_shim[:-1] + bytes([original_shim[-1] ^ 1]))
+        before = self._owned_snapshot()
+
+        modified = self.run_install("--force", "--alias-codex", "--install-skill")
+
+        self.assertNotEqual(modified.returncode, 0)
+        self.assertIn("modified or foreign shim", modified.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_config_scope_change_while_locking_fails_before_mutation(self) -> None:
+        self.install()
+        before = self._owned_snapshot()
+        spec = importlib.util.spec_from_file_location("installer_config_race", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        original_load = installer.load_existing_config
+        calls = 0
+
+        def stale_first_load(path: Path, force: bool) -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {}
+            return original_load(path, force)
+
+        other_root = self.root / "other-scope"
+        arguments = self.installer_arguments(
+            "--bin-dir",
+            str(other_root / "bin"),
+            "--shell-rc",
+            str(other_root / "shellrc"),
+            "--codex-home",
+            str(other_root / "codex-home"),
+        )
+        with (
+            mock.patch.object(
+                installer, "load_existing_config", side_effect=stale_first_load
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "changed while acquiring locks"):
+                installer.main(arguments)
+
+        self.assertEqual(self._owned_snapshot(), before)
+        self.assertFalse(other_root.exists())
+
+    def _test_session_prefix_scope_is_immutable_for_v2_install(self) -> None:
+        self.install("--session-prefix", "account_one")
+        before = self._owned_snapshot()
+
+        changed = self.run_install("--session-prefix", "account_two")
+
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn("installer-owned session scope", changed.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_casefolded_path_aliases_fail_before_mutation(self) -> None:
+        case_config = self.root / "Scope"
+        case_rc = self.root / "scope" / "config.json"
+
+        result = self.run_install(
+            "--config-dir",
+            str(case_config),
+            "--shell-rc",
+            str(case_rc),
+            "--alias-codex",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("managed paths overlap", result.stderr)
+        self.assertFalse(case_config.exists())
+        self.assertFalse(case_rc.exists())
+
+    def _test_case_alias_cannot_pin_managed_shim_as_codex(self) -> None:
+        self.install()
+        shim = self.bin_dir / "codex-tmux"
+        case_alias = shim.with_name("CODEX-TMUX")
+        if not case_alias.exists() or not os.path.samefile(shim, case_alias):
+            self.skipTest("case-insensitive filesystem required")
+        before = self._owned_snapshot()
+
+        result = self.run_install("--codex-bin", str(case_alias))
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("official Codex executable", result.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_self_located_skill_is_not_claimed_or_removed(self) -> None:
+        located_home = self.root / "located-codex-home"
+        located_skill = located_home / "skills" / "setup-codex-tmux-sessions"
+        shutil.copytree(
+            SCRIPTS.parent,
+            located_skill,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        before = {
+            path.relative_to(located_skill): path.read_bytes()
+            for path in located_skill.rglob("*")
+            if path.is_file()
+        }
+        located_install = located_skill / "scripts" / "install.py"
+        located_uninstall = located_skill / "scripts" / "uninstall.py"
+        located_config = self.root / "located-config"
+        located_bin = self.root / "located-bin"
+        located_rc = self.root / "located-rc"
+        common = [
+            "--codex-home",
+            str(located_home),
+            "--config-dir",
+            str(located_config),
+            "--bin-dir",
+            str(located_bin),
+            "--shell-rc",
+            str(located_rc),
+        ]
+        install_command = [
+            sys.executable,
+            str(located_install),
+            "--codex-bin",
+            str(self.fake_codex),
+            "--tmux-bin",
+            str(self.tmux),
+            *common,
+            "--install-skill",
+        ]
+
+        first = subprocess.run(
+            install_command,
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+        second = subprocess.run(
+            install_command,
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+        config = json.loads((located_config / "config.json").read_text())
+        removed = subprocess.run(
+            [sys.executable, str(located_uninstall), *common],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+
+        self.assertEqual(first.returncode, 0, first.stderr or first.stdout)
+        self.assertEqual(second.returncode, 0, second.stderr or second.stdout)
+        self.assertNotIn("skill_tree_sha256", config)
+        self.assertEqual(removed.returncode, 0, removed.stderr or removed.stdout)
+        self.assertEqual(
+            {
+                path.relative_to(located_skill): path.read_bytes()
+                for path in located_skill.rglob("*")
+                if path.is_file()
+            },
+            before,
+        )
+
+    def _test_atomic_create_and_rollback_preserve_race_winner(self) -> None:
+        spec = importlib.util.spec_from_file_location("installer_o_excl", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        target = Path(os.path.realpath(self.root)) / "race-winner"
+        sentinel = b"concurrent owner\n"
+        original_open = installer.os.open
+
+        def lose_create(path: str, flags: int, mode: int = 0o777) -> int:
+            if Path(path) == target:
+                fd = original_open(
+                    path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                os.write(fd, sentinel)
+                os.close(fd)
+                raise FileExistsError(path)
+            return original_open(path, flags, mode)
+
+        with mock.patch.object(installer.os, "open", side_effect=lose_create):
+            with self.assertRaises(FileExistsError):
+                installer.atomic_create_bytes(target, b"ours", 0o600, "race target")
+        self.assertEqual(target.read_bytes(), sentinel)
+
+        target.unlink()
+        rollback = installer.Rollback()
+        rollback.capture(target, "race target")
+        target.write_bytes(sentinel)
+        with self.assertRaisesRegex(RuntimeError, "recovery backup retained"):
+            rollback.restore()
+        self.assertEqual(target.read_bytes(), sentinel)
+        recovery = rollback.recovery_path
+        rollback.close()
+        self.assertTrue(recovery.exists())
+        shutil.rmtree(recovery)
+
+    def _test_concurrent_rc_edits_are_never_overwritten(self) -> None:
+        original = b"export KEEP=1\n"
+        concurrent = b"export CONCURRENT=1\n"
+        self.rc_path.write_bytes(original)
+        spec = importlib.util.spec_from_file_location("installer_rc_race", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        original_update = installer.backup_then_write_rc
+
+        def edit_before_update(*args: object, **kwargs: object) -> None:
+            self.rc_path.write_bytes(concurrent)
+            original_update(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                installer, "backup_then_write_rc", side_effect=edit_before_update
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "shell startup file changed"):
+                installer.main(self.installer_arguments("--alias-codex"))
+        self.assertEqual(self.rc_path.read_bytes(), concurrent)
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.bin_dir.exists())
+
+        # Repeat the race with an initially absent RC.  The concurrent creator
+        # must win O_EXCL, survive rollback, and never be mistaken for ours.
+        self.rc_path.unlink()
+        absent_winner = b"export CREATED_CONCURRENTLY=1\n"
+        original_create = installer.atomic_create_bytes
+
+        def create_rc_first(
+            path: Path, content: bytes, mode: int, label: str
+        ) -> tuple[int, int]:
+            if path == installer.lexical_path(self.rc_path, "test shell startup file"):
+                path.write_bytes(absent_winner)
+                raise FileExistsError(path)
+            return original_create(path, content, mode, label)
+
+        original_mkdtemp = installer.tempfile.mkdtemp
+
+        def local_mkdtemp(*args: object, **kwargs: object) -> str:
+            kwargs["dir"] = str(self.root)
+            return original_mkdtemp(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                installer, "atomic_create_bytes", side_effect=create_rc_first
+            ),
+            mock.patch.object(installer.tempfile, "mkdtemp", side_effect=local_mkdtemp),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "concurrently created path"):
+                installer.main(self.installer_arguments("--alias-codex"))
+        self.assertEqual(self.rc_path.read_bytes(), absent_winner)
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.bin_dir.exists())
+        for recovery in self.root.glob("codex-tmux-session-manager-rollback-*"):
+            shutil.rmtree(recovery)
+
+        self.rc_path.write_bytes(original)
+        self.install("--alias-codex")
+        config_before = (self.config_dir / "config.json").read_bytes()
+        shim_before = (self.bin_dir / "codex-tmux").read_bytes()
+        spec = importlib.util.spec_from_file_location("uninstaller_rc_race", UNINSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        uninstaller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(uninstaller)
+        original_recheck = uninstaller.require_unchanged_rc
+        raced = False
+
+        def edit_before_recheck(*args: object, **kwargs: object) -> bytes:
+            nonlocal raced
+            if not raced:
+                raced = True
+                with self.rc_path.open("ab") as handle:
+                    handle.write(b"# concurrent user edit\n")
+            return original_recheck(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                uninstaller, "require_unchanged_rc", side_effect=edit_before_recheck
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "shell startup file changed"):
+                uninstaller.main(
+                    [
+                        "--codex-home",
+                        str(self.codex_home),
+                        "--shell-rc",
+                        str(self.rc_path),
+                        "--bin-dir",
+                        str(self.bin_dir),
+                        "--config-dir",
+                        str(self.config_dir),
+                    ]
+                )
+        self.assertEqual((self.config_dir / "config.json").read_bytes(), config_before)
+        self.assertEqual((self.bin_dir / "codex-tmux").read_bytes(), shim_before)
+        self.assertIn(b"# concurrent user edit\n", self.rc_path.read_bytes())
+
+    def _test_v01_synthetic_backup_provenance(self) -> None:
+        """Prove legacy backup ownership without retaining historical source."""
+        spec = importlib.util.spec_from_file_location("installer_provenance", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        original = b"export LEGACY_KEEP=1\r\n"
+        legacy_block = installer.legacy_managed_block(self.bin_dir)
+        original_text = original.decode("utf-8")
+        installed = (
+            original_text.rstrip("\n")
+            + ("\n\n" if original_text.strip() else "")
+            + legacy_block.decode("utf-8")
+        ).encode("utf-8")
+        backup = self.rc_path.with_name(
+            self.rc_path.name + ".codex-tmux-session-manager.bak"
+        )
+        backup.write_bytes(original)
+        self.assertTrue(
+            installer.legacy_backup_matches_install(
+                backup.read_bytes(), installed, legacy_block
+            )
+        )
+        backup.write_bytes(b"foreign\n")
+        self.assertFalse(
+            installer.legacy_backup_matches_install(
+                backup.read_bytes(), installed, legacy_block
+            )
+        )
+
+    def _test_rollback_failure_retains_recovery_backup(self) -> None:
+        spec = importlib.util.spec_from_file_location("installer_rollback", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        target = Path(os.path.realpath(self.root)) / "rollback-target"
+        target.write_text("before\n", encoding="utf-8")
+        rollback = installer.Rollback()
+        rollback.capture(target, "rollback test")
+        target.write_text("after\n", encoding="utf-8")
+        rollback.register_created(target)
+        original_copy = installer.shutil.copy2
+
+        def fail_restore(
+            source: object, destination: object, *args: object, **kwargs: object
+        ) -> object:
+            if Path(destination) == target:
+                raise OSError("injected restoration failure")
+            return original_copy(source, destination, *args, **kwargs)
+
+        with mock.patch.object(installer.shutil, "copy2", side_effect=fail_restore):
+            with self.assertRaisesRegex(RuntimeError, "recovery backup retained"):
+                rollback.restore()
+        recovery = rollback.recovery_path
+        self.assertTrue(recovery.is_dir())
+        self.assertIn(b"before\n", [path.read_bytes() for path in recovery.iterdir()])
+        rollback.close()
+        self.assertTrue(recovery.is_dir())
+        shutil.rmtree(recovery)
+
+    def _test_identity_change_refuses_even_with_force(self) -> None:
+        self.install("--alias-codex")
+        config_path = self.config_dir / "config.json"
+        config = self.config()
+        original_id = str(config["manager_id"])
+        config["account_identity"] = {
+            "uid": -1,
+            "home": "other",
+            "codex_home": "other",
+            "config_dir": "other",
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        result = self.run_install("--force", "--force-alias")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("identity or scope changed", result.stderr)
+        self.assertEqual(self.config()["manager_id"], original_id)
+
+    def _test_v2_paths_are_immutable_and_omitted_values_reuse_config(self) -> None:
+        self.install()
+        original = self.config()
+
+        unchanged = self.run_install()
+        wrong_bin = self.run_install("--bin-dir", str(self.root / "other-bin"))
+        wrong_rc = self.run_install("--shell-rc", str(self.root / "other-rc"))
+        wrong_home = self.run_install("--codex-home", str(self.root / "other-home"))
+
+        self.assertEqual(unchanged.returncode, 0, unchanged.stderr or unchanged.stdout)
+        self.assertNotEqual(wrong_bin.returncode, 0)
+        self.assertNotEqual(wrong_rc.returncode, 0)
+        self.assertNotEqual(wrong_home.returncode, 0)
+        self.assertEqual(self.config()["bin_dir"], original["bin_dir"])
+        self.assertEqual(self.config()["shell_rc"], original["shell_rc"])
+        self.assertEqual(self.config()["codex_home"], original["codex_home"])
+
+    def _test_v1_uninstall_rejects_nonrelease_legacy_image_without_mutation(
+        self,
+    ) -> None:
+        self.install("--alias-codex")
+        config_path = self.config_dir / "config.json"
+        config = self.config()
+        manager_id = str(config["manager_id"])
+        for key in (
+            "bin_dir",
+            "shell_rc",
+            "account_identity",
+            "installer_schema_version",
+            "artifact_hashes",
+            "codex_binary",
+            "python_binary",
+            "shell_rc_block_format",
+            "shell_rc_backup_sha256",
+            "shell_rc_created",
+        ):
+            config.pop(key, None)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        replacements = {
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-manager", manager_id
+            ): "# codex-tmux-session-manager: managed-manager",
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-shim", manager_id
+            ): "# codex-tmux-session-manager: managed-shim",
+            "{}:{}".format(
+                "# codex-tmux-session-manager: managed-launcher", manager_id
+            ): "# codex-tmux-session-manager: managed-launcher",
+            "# >>> codex-tmux-session-manager:{} >>>".format(
+                manager_id
+            ): "# >>> codex-tmux-session-manager >>>",
+            "# <<< codex-tmux-session-manager:{} <<<".format(
+                manager_id
+            ): "# <<< codex-tmux-session-manager <<<",
+        }
+        for path in (
+            self.config_dir / "codex_tmux.py",
+            self.config_dir / "codex_launcher.sh",
+            self.bin_dir / "codex-tmux",
+            self.bin_dir / "codex-cli",
+            self.rc_path,
+        ):
+            text = path.read_text(encoding="utf-8")
+            for old, new in replacements.items():
+                text = text.replace(old, new)
+            path.write_text(text, encoding="utf-8")
+
+        before = self._owned_snapshot()
+        result = self.run_uninstall()
+
+        # The immutable v0.1 manager bytes are intentionally not retained in
+        # this test suite.  A generic-marker image made from this checkout is
+        # therefore foreign and must be left untouched.
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("manager data is modified or foreign", result.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_late_skill_failure_rolls_back_every_created_destination(self) -> None:
+        spec = importlib.util.spec_from_file_location("installer_under_test", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments(
+            "--codex-home", str(self.codex_home), "--install-skill"
+        )
+        skill = self.codex_home / "skills" / "setup-codex-tmux-sessions"
+        source_skill = SCRIPTS.parent
+        original_copytree = installer.shutil.copytree
+
+        def partial_skill_copy(
+            source: object,
+            destination: object,
+            *copy_args: object,
+            **copy_kwargs: object,
+        ) -> object:
+            source_path = Path(os.path.realpath(str(source)))
+            destination_path = Path(os.path.realpath(str(destination)))
+            if source_path == source_skill.resolve() and destination_path == Path(
+                os.path.realpath(skill)
+            ):
+                destination_path.mkdir(parents=True)
+                (destination_path / "partial").write_bytes(b"partial copy\n")
+                raise OSError("injected partial skill copy failure")
+            return original_copytree(source, destination, *copy_args, **copy_kwargs)
+
+        with (
+            mock.patch.object(
+                installer.shutil, "copytree", side_effect=partial_skill_copy
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaises(OSError):
+                installer.main(args)
+
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.bin_dir.exists())
+        self.assertFalse(self.codex_home.exists())
+        self.assertFalse(self.rc_path.exists())
+
+        self.install("--install-skill")
+
+        def tree_snapshot() -> dict[Path, tuple[str, int, bytes]]:
+            return {
+                path.relative_to(skill): (
+                    "directory" if path.is_dir() else "file",
+                    stat.S_IMODE(path.stat().st_mode),
+                    b"" if path.is_dir() else path.read_bytes(),
+                )
+                for path in (skill, *sorted(skill.rglob("*")))
+            }
+
+        owned_before = self._owned_snapshot()
+        skill_before = tree_snapshot()
+        with (
+            mock.patch.object(
+                installer.shutil, "copytree", side_effect=partial_skill_copy
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaises(OSError):
+                installer.main(args)
+        self.assertEqual(self._owned_snapshot(), owned_before)
+        self.assertEqual(tree_snapshot(), skill_before)
+
+    def _test_scoped_marker_does_not_match_another_manager_prefix(self) -> None:
+        self.install()
+        config_path = self.config_dir / "config.json"
+        config = self.config()
+        manager_id = str(config["manager_id"])
+        transferred_id = manager_id + "-other"
+        shim = self.bin_dir / "codex-tmux"
+        shim.write_text(
+            "# {}:{}\n".format(
+                "codex-tmux-session-manager: managed-shim", transferred_id
+            ),
+            encoding="utf-8",
+        )
+        config["manager_id"] = manager_id
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        result = self.run_uninstall()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(shim.exists())
+        self.assertIn(transferred_id, shim.read_text(encoding="utf-8"))
+
+    def _test_v2_rejects_every_modified_owned_artifact_before_mutating(self) -> None:
+        self.rc_path.write_bytes(b"export KEEP=1\n")
+        self.install("--alias-codex", "--install-skill")
+        skill_file = (
+            self.codex_home / "skills" / "setup-codex-tmux-sessions" / "SKILL.md"
+        )
+        targets = [
+            self.config_dir / "config.json",
+            self.config_dir / "codex_tmux.py",
+            self.config_dir / "codex_launcher.sh",
+            self.bin_dir / "codex-tmux",
+            self.bin_dir / "codex-cli",
+            self.rc_path,
+            self.rc_path.with_name(
+                self.rc_path.name + ".codex-tmux-session-manager.bak"
+            ),
+            skill_file,
+        ]
+        for target in targets:
+            original = target.read_bytes()
+            mode = stat.S_IMODE(target.stat().st_mode)
+            target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            target.chmod(mode)
+            before = self._owned_snapshot()
+            result = self.run_uninstall("--purge", "--remove-skill")
+            self.assertNotEqual(result.returncode, 0, target)
+            self.assertEqual(self._owned_snapshot(), before, target)
+            target.write_bytes(original)
+            target.chmod(mode)
+
+    def _test_v2_update_refuses_modified_declared_backup_before_mutating(self) -> None:
+        original_rc = b"export KEEP=1\r\n"
+        self.rc_path.write_bytes(original_rc)
+        self.install("--alias-codex")
+        backup = self.rc_path.with_name(
+            self.rc_path.name + ".codex-tmux-session-manager.bak"
+        )
+        backup.write_bytes(b"tampered backup\n")
+        before = self._owned_snapshot()
+
+        updated = self.run_install("--force", "--alias-codex")
+
+        self.assertNotEqual(updated.returncode, 0)
+        self.assertIn("shell startup backup is modified", updated.stderr)
+        self.assertEqual(self._owned_snapshot(), before)
+
+    def _test_uninstall_late_failure_restores_bytes_modes_and_rc_backup(self) -> None:
+        self.rc_path.write_text("export KEEP=1\n", encoding="utf-8")
+        self.install("--alias-codex", "--install-skill")
+        before = self._owned_snapshot()
+        skill = self.codex_home / "skills" / "setup-codex-tmux-sessions"
+
+        def skill_snapshot() -> dict[Path, tuple[str, int, bytes]]:
+            snapshot: dict[Path, tuple[str, int, bytes]] = {}
+            for path in (skill, *sorted(skill.rglob("*"))):
+                relative = path.relative_to(skill)
+                mode = stat.S_IMODE(path.stat().st_mode)
+                snapshot[relative] = (
+                    "directory" if path.is_dir() else "file",
+                    mode,
+                    b"" if path.is_dir() else path.read_bytes(),
+                )
+            return snapshot
+
+        skill_before = skill_snapshot()
+        spec = importlib.util.spec_from_file_location(
+            "uninstaller_under_test", UNINSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        uninstaller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(uninstaller)
+        original_write = uninstaller.atomic_write_bytes
+
+        def fail_on_rc_write(
+            path: Path,
+            content: bytes,
+            mode: int,
+            label: str,
+            *expected: object,
+        ) -> tuple[int, int]:
+            if label == "shell startup file":
+                raise OSError("injected late failure")
+            return original_write(path, content, mode, label, *expected)
+
+        with (
+            mock.patch.object(
+                uninstaller, "atomic_write_bytes", side_effect=fail_on_rc_write
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaises(OSError):
+                uninstaller.main(
+                    [
+                        "--config-dir",
+                        str(self.config_dir),
+                        "--bin-dir",
+                        str(self.bin_dir),
+                        "--shell-rc",
+                        str(self.rc_path),
+                        "--codex-home",
+                        str(self.codex_home),
+                        "--purge",
+                        "--remove-skill",
+                    ]
+                )
+        self.assertEqual(self._owned_snapshot(), before)
+        self.assertEqual(skill_snapshot(), skill_before)
+
+    def _test_partial_skill_removal_failure_restores_the_complete_tree(self) -> None:
+        self.install("--install-skill")
+        before = self._owned_snapshot()
+        skill = self.codex_home / "skills" / "setup-codex-tmux-sessions"
+
+        def skill_snapshot() -> dict[Path, tuple[str, int, bytes]]:
+            return {
+                path.relative_to(skill): (
+                    "directory" if path.is_dir() else "file",
+                    stat.S_IMODE(path.stat().st_mode),
+                    b"" if path.is_dir() else path.read_bytes(),
+                )
+                for path in (skill, *sorted(skill.rglob("*")))
+            }
+
+        skill_before = skill_snapshot()
+        spec = importlib.util.spec_from_file_location(
+            "uninstaller_partial_skill", UNINSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        uninstaller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(uninstaller)
+        original_rmtree = uninstaller.shutil.rmtree
+        injected = False
+
+        def partial_rmtree(path: object, *args: object, **kwargs: object) -> None:
+            nonlocal injected
+            if (
+                Path(os.path.realpath(str(path))) == Path(os.path.realpath(skill))
+                and not injected
+            ):
+                injected = True
+                (skill / "SKILL.md").unlink()
+                raise OSError("injected partial skill removal failure")
+            original_rmtree(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(uninstaller.shutil, "rmtree", side_effect=partial_rmtree),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(OSError, "partial skill removal"):
+                uninstaller.main(
+                    [
+                        "--config-dir",
+                        str(self.config_dir),
+                        "--bin-dir",
+                        str(self.bin_dir),
+                        "--shell-rc",
+                        str(self.rc_path),
+                        "--codex-home",
+                        str(self.codex_home),
+                    ]
+                )
+
+        self.assertEqual(self._owned_snapshot(), before)
+        self.assertEqual(skill_snapshot(), skill_before)
+
+    def _test_legacy_manifest_constants_are_immutable_sha256_values(self) -> None:
+        spec = importlib.util.spec_from_file_location("uninstaller_manifest", UNINSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        uninstaller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(uninstaller)
+        self.assertEqual(
+            uninstaller.LEGACY_MANAGER_PAYLOAD_SHA256,
+            "b6da905a8aa1eca833fe4942840618a3f026775d81b3201f9f6f92cfb33d5fc7",
+        )
+        self.assertEqual(
+            uninstaller.LEGACY_SKILL_TREE_CONTENT_SHA256,
+            "6f7d5c9b5f940efc813b79a694df321f995e64b4766c906f01cace8cbc477ee3",
+        )
+        installer_spec = importlib.util.spec_from_file_location(
+            "installer_manifest", INSTALL
+        )
+        self.assertIsNotNone(installer_spec)
+        self.assertIsNotNone(installer_spec.loader)
+        installer = importlib.util.module_from_spec(installer_spec)
+        installer_spec.loader.exec_module(installer)
+        self.assertEqual(
+            installer.LEGACY_MANAGER_PAYLOAD_SHA256,
+            uninstaller.LEGACY_MANAGER_PAYLOAD_SHA256,
+        )
+        self.assertEqual(
+            installer.legacy_manager_digests(),
+            {installer.LEGACY_MANAGER_PAYLOAD_SHA256},
+        )
+        self.assertEqual(
+            installer.LEGACY_SKILL_TREE_SHA256,
+            uninstaller.LEGACY_SKILL_TREE_CONTENT_SHA256,
+        )
+
+    def _test_subprocess_locks_ignore_tmpdir_and_inverse_resource_order(self) -> None:
+        """Separate processes must serialize even when callers order paths differently."""
+        config_a = self.root / "config-a"
+        config_b = self.root / "config-b"
+        shared_bin = self.root / "shared-bin"
+        shared_rc = self.root / "shared-rc"
+        code = (
+            "import importlib.util,sys,time; from pathlib import Path; "
+            "s=importlib.util.spec_from_file_location('install_lock',sys.argv[1]); "
+            "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+            "p=[Path(x) for x in sys.argv[2:]]; "
+            "exec(\"with m.operation_lock(*p):\\n print('locked', flush=True)\\n time.sleep(.45)\")"
+        )
+        first_env = dict(self.environment, TMPDIR=str(self.root / "tmp-a"))
+        second_env = dict(self.environment, TMPDIR=str(self.root / "tmp-b"))
+        first = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                code,
+                str(INSTALL),
+                str(config_a),
+                str(shared_bin),
+                str(shared_rc),
+            ],
+            env=first_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.assertEqual(first.stdout.readline().strip(), "locked")
+        started = time.monotonic()
+        second = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                code,
+                str(INSTALL),
+                str(shared_rc),
+                str(shared_bin),
+                str(config_b),
+            ],
+            env=second_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        second_stdout, second_stderr = second.communicate(timeout=5)
+        first_stdout, first_stderr = first.communicate(timeout=5)
+        self.assertEqual(first.returncode, 0, first_stderr)
+        self.assertEqual(second.returncode, 0, second_stderr)
+        self.assertIn("locked", second_stdout)
+        self.assertGreaterEqual(time.monotonic() - started, 0.35)
+
+        transition = self.root / "lock-transition"
+        transition_body = (
+            "with m.operation_lock(p):\n"
+            " p.mkdir(exist_ok=True)\n"
+            " print('locked', flush=True)\n"
+            " time.sleep(.45)\n"
+        )
+        transition_code = (
+            "import importlib.util,sys,time; from pathlib import Path; "
+            "s=importlib.util.spec_from_file_location('install_transition',sys.argv[1]); "
+            "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+            "p=Path(sys.argv[2]); "
+            "exec({!r})".format(transition_body)
+        )
+        first = subprocess.Popen(
+            [sys.executable, "-c", transition_code, str(INSTALL), str(transition)],
+            env=self.environment,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.assertIsNotNone(first.stdout)
+        self.assertEqual(first.stdout.readline().strip(), "locked")
+        started = time.monotonic()
+        second = subprocess.Popen(
+            [sys.executable, "-c", transition_code, str(INSTALL), str(transition)],
+            env=self.environment,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        second_stdout, second_stderr = second.communicate(timeout=5)
+        first_stdout, first_stderr = first.communicate(timeout=5)
+        self.assertEqual(first.returncode, 0, first_stderr)
+        self.assertEqual(second.returncode, 0, second_stderr)
+        self.assertIn("locked", second_stdout)
+        self.assertGreaterEqual(time.monotonic() - started, 0.35)
+
+
+class InstallerTests(InstallerTestMixin, unittest.TestCase):
+    """Install and uninstall behavior that does not need a tmux server."""
+
+    test_dry_run_writes_nothing = InstallerTestMixin._test_dry_run_writes_nothing
+    test_default_install_leaves_official_codex_and_rc_unchanged = (
+        InstallerTestMixin._test_default_install_leaves_official_codex_and_rc_unchanged
+    )
+    test_custom_config_path_permissions_and_pinned_launcher = (
+        InstallerTestMixin._test_custom_config_path_permissions_and_pinned_launcher
+    )
+    test_reinstall_preserves_manager_identity_and_settings = (
+        InstallerTestMixin._test_reinstall_preserves_manager_identity_and_settings
+    )
+    test_multiple_accounts_remain_isolated_and_cannot_share_alias_rc = InstallerTestMixin._test_multiple_accounts_remain_isolated_and_cannot_share_alias_rc
+    test_alias_is_idempotent_and_no_alias_removes_only_managed_block = InstallerTestMixin._test_alias_is_idempotent_and_no_alias_removes_only_managed_block
+    test_managed_alias_block_operations_preserve_exact_shell_bytes = InstallerTestMixin._test_managed_alias_block_operations_preserve_exact_shell_bytes
+    test_tmux_version_requirement_accepts_suffixed_modern_versions = InstallerTestMixin._test_tmux_version_requirement_accepts_suffixed_modern_versions
+    test_fresh_alias_refuses_unowned_backup_before_mutation = (
+        InstallerTestMixin._test_fresh_alias_refuses_unowned_backup_before_mutation
+    )
+    test_rc_lifecycle_preserves_crlf_and_missing_trailing_newline = InstallerTestMixin._test_rc_lifecycle_preserves_crlf_and_missing_trailing_newline
+    test_absent_and_empty_rc_lifecycles_remain_distinct = (
+        InstallerTestMixin._test_absent_and_empty_rc_lifecycles_remain_distinct
+    )
+    test_no_alias_rejects_non_file_rc_before_mutation = (
+        InstallerTestMixin._test_no_alias_rejects_non_file_rc_before_mutation
+    )
+    test_alias_disabled_older_v2_uninstall_ignores_directory_rc = (
+        InstallerTestMixin._test_alias_disabled_older_v2_uninstall_ignores_directory_rc
+    )
+    test_rejects_overlapping_managed_paths_before_mutation = (
+        InstallerTestMixin._test_rejects_overlapping_managed_paths_before_mutation
+    )
+    test_overlapping_v2_and_legacy_manifests_fail_closed = (
+        InstallerTestMixin._test_overlapping_v2_and_legacy_manifests_fail_closed
+    )
+    test_refuses_unrecognized_targets_aliases_and_symlinks = (
+        InstallerTestMixin._test_refuses_unrecognized_targets_aliases_and_symlinks
+    )
+    test_refuses_shell_rc_symlink_and_codex_cli_self_loop = (
+        InstallerTestMixin._test_refuses_shell_rc_symlink_and_codex_cli_self_loop
+    )
+    test_xdg_default_and_existing_codex_home_are_preserved = (
+        InstallerTestMixin._test_xdg_default_and_existing_codex_home_are_preserved
+    )
+    test_failed_requested_session_stop_aborts_uninstall = (
+        InstallerTestMixin._test_failed_requested_session_stop_aborts_uninstall
+    )
+    test_uninstall_refuses_modified_expected_artifacts_before_mutation = InstallerTestMixin._test_uninstall_refuses_modified_expected_artifacts_before_mutation
+    test_deprecated_uninstall_cleanup_flags_remain_compatible = (
+        InstallerTestMixin._test_deprecated_uninstall_cleanup_flags_remain_compatible
+    )
+    test_default_uninstall_removes_config_and_allows_clean_reinstall = InstallerTestMixin._test_default_uninstall_removes_config_and_allows_clean_reinstall
+    test_refuses_parent_symlinks_for_install_and_uninstall = (
+        InstallerTestMixin._test_refuses_parent_symlinks_for_install_and_uninstall
+    )
+    test_refuses_replaceable_destination_directory = (
+        InstallerTestMixin._test_refuses_replaceable_destination_directory
+    )
+    test_uninstall_uses_configured_paths_and_scoped_markers = (
+        InstallerTestMixin._test_uninstall_uses_configured_paths_and_scoped_markers
+    )
+    test_v1_nonrelease_image_is_not_trusted_for_migration = (
+        InstallerTestMixin._test_v1_nonrelease_image_is_not_trusted_for_migration
+    )
+    test_v1_default_launcher_shape_is_not_enough_without_release_digest = InstallerTestMixin._test_v1_default_launcher_shape_is_not_enough_without_release_digest
+    test_v1_tampered_manager_refuses_before_mutation_even_with_force = InstallerTestMixin._test_v1_tampered_manager_refuses_before_mutation_even_with_force
+    test_v2_manifest_tampering_refuses_before_update_writes = (
+        InstallerTestMixin._test_v2_manifest_tampering_refuses_before_update_writes
+    )
+    test_config_scope_change_while_locking_fails_before_mutation = (
+        InstallerTestMixin._test_config_scope_change_while_locking_fails_before_mutation
+    )
+    test_session_prefix_scope_is_immutable_for_v2_install = (
+        InstallerTestMixin._test_session_prefix_scope_is_immutable_for_v2_install
+    )
+    test_casefolded_path_aliases_fail_before_mutation = (
+        InstallerTestMixin._test_casefolded_path_aliases_fail_before_mutation
+    )
+    test_case_alias_cannot_pin_managed_shim_as_codex = (
+        InstallerTestMixin._test_case_alias_cannot_pin_managed_shim_as_codex
+    )
+    test_self_located_skill_is_not_claimed_or_removed = (
+        InstallerTestMixin._test_self_located_skill_is_not_claimed_or_removed
+    )
+    test_atomic_create_and_rollback_preserve_race_winner = (
+        InstallerTestMixin._test_atomic_create_and_rollback_preserve_race_winner
+    )
+    test_concurrent_rc_edits_are_never_overwritten = (
+        InstallerTestMixin._test_concurrent_rc_edits_are_never_overwritten
+    )
+    test_v01_synthetic_backup_provenance = (
+        InstallerTestMixin._test_v01_synthetic_backup_provenance
+    )
+    test_identity_change_refuses_even_with_force = (
+        InstallerTestMixin._test_identity_change_refuses_even_with_force
+    )
+    test_v2_paths_are_immutable_and_omitted_values_reuse_config = (
+        InstallerTestMixin._test_v2_paths_are_immutable_and_omitted_values_reuse_config
+    )
+    test_v1_uninstall_rejects_nonrelease_legacy_image_without_mutation = InstallerTestMixin._test_v1_uninstall_rejects_nonrelease_legacy_image_without_mutation
+    test_late_skill_failure_rolls_back_every_created_destination = (
+        InstallerTestMixin._test_late_skill_failure_rolls_back_every_created_destination
+    )
+    test_rollback_failure_retains_recovery_backup = (
+        InstallerTestMixin._test_rollback_failure_retains_recovery_backup
+    )
+    test_scoped_marker_does_not_match_another_manager_prefix = (
+        InstallerTestMixin._test_scoped_marker_does_not_match_another_manager_prefix
+    )
+    test_v2_rejects_every_modified_owned_artifact_before_mutating = InstallerTestMixin._test_v2_rejects_every_modified_owned_artifact_before_mutating
+    test_v2_update_refuses_modified_declared_backup_before_mutating = InstallerTestMixin._test_v2_update_refuses_modified_declared_backup_before_mutating
+    test_uninstall_late_failure_restores_bytes_modes_and_rc_backup = InstallerTestMixin._test_uninstall_late_failure_restores_bytes_modes_and_rc_backup
+    test_partial_skill_removal_failure_restores_the_complete_tree = InstallerTestMixin._test_partial_skill_removal_failure_restores_the_complete_tree
+    test_legacy_manifest_constants_are_immutable_sha256_values = (
+        InstallerTestMixin._test_legacy_manifest_constants_are_immutable_sha256_values
+    )
+    test_subprocess_locks_ignore_tmpdir_and_inverse_resource_order = InstallerTestMixin._test_subprocess_locks_ignore_tmpdir_and_inverse_resource_order
+
+
+class InstallerStopSessionsTests(InstallerTestMixin, unittest.TestCase):
+    """Verify uninstall delegates ownership filtering to the installed manager."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        if self.real_tmux is None:
+            self.skipTest(
+                "tmux is required for the isolated session-stop integration test"
+            )
+        self.socket_name = "ctm_installer_" + uuid.uuid4().hex[:16]
+        self.tmux_shim = self.root / "tmux-isolated"
+        self._write_executable(
+            self.tmux_shim,
+            "#!/bin/sh\nexec '{}' -L '{}' -f /dev/null \"$@\"\n".format(
+                self.tmux, self.socket_name
+            ),
+        )
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self._write_executable(
+            self.fake_codex, "#!/bin/sh\nwhile :; do sleep 60; done\n"
+        )
+
+    def tearDown(self) -> None:
+        if hasattr(self, "tmux_shim"):
+            subprocess.run(
+                [str(self.tmux_shim), "kill-server"],
+                env=getattr(self, "environment", None),
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=8,
+            )
+        super().tearDown()
+
+    def test_stop_sessions_leaves_foreign_prefix_session_running(self) -> None:
+        result = self.run_install("--tmux-bin", str(self.tmux_shim))
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        config_path = self.config_dir / "config.json"
+        manager = self.config_dir / "codex_tmux.py"
+        managed = subprocess.run(
+            [
+                sys.executable,
+                str(manager),
+                "--config",
+                str(config_path),
+                "start",
+                "owned",
+                str(self.project),
+            ],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(managed.returncode, 0, managed.stderr or managed.stdout)
+        foreign = subprocess.run(
+            [
+                str(self.tmux_shim),
+                "new-session",
+                "-d",
+                "-s",
+                "codex-foreign",
+                "-c",
+                str(self.project),
+                "sleep",
+                "600",
+            ],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(foreign.returncode, 0, foreign.stderr)
+
+        removed = self.run_uninstall("--stop-sessions")
+
+        self.assertEqual(removed.returncode, 0, removed.stderr or removed.stdout)
+        owned_status = subprocess.run(
+            [str(self.tmux_shim), "has-session", "-t", "codex-owned"],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=8,
+        )
+        foreign_status = subprocess.run(
+            [str(self.tmux_shim), "has-session", "-t", "codex-foreign"],
+            env=self.environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=8,
+        )
+        self.assertNotEqual(owned_status.returncode, 0)
+        self.assertEqual(foreign_status.returncode, 0, foreign_status.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
