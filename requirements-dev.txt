@@ -3,4 +3,4 @@ coverage==7.10.7
 mypy==1.17.1
 ruff==0.12.11
 shellcheck-py==0.10.0.1
-yamllint==1.37.1
+yamllint==1.38.0
