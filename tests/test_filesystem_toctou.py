@@ -16,6 +16,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import shutil
 from typing import Any
 from unittest import mock
 
@@ -53,7 +54,7 @@ class FilesystemTOCTOUTests(unittest.TestCase):
         self.home.mkdir()
         self.fake_codex = self.root / "codex"
         self.fake_tmux = self.root / "tmux"
-        self._write_executable(self.fake_codex, "#!/bin/sh\nexit 0\n")
+        self._copy_native_executable(self.fake_codex)
         self._write_executable(self.fake_tmux, "#!/bin/sh\nprintf 'tmux 3.4\\n'\n")
         self.installer = load_module("toctou_installer", INSTALL)
         self.uninstaller = load_module("toctou_uninstaller", UNINSTALL)
@@ -74,6 +75,11 @@ class FilesystemTOCTOUTests(unittest.TestCase):
     def _write_executable(path: Path, content: str) -> None:
         path.write_text(content, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    @staticmethod
+    def _copy_native_executable(path: Path) -> None:
+        shutil.copyfile(Path(sys.executable), path)
+        path.chmod(0o700)
 
     @staticmethod
     def _atomic_replace(path: Path, content: bytes) -> None:
@@ -262,6 +268,34 @@ class FilesystemTOCTOUTests(unittest.TestCase):
                 self.update_v2()
 
         self.assertEqual(shim.read_bytes(), replacement)
+
+    def test_codex_native_resolution_hash_race_fails_before_writes(self) -> None:
+        """A replacement after static resolution cannot become the pinned runtime."""
+        replacement = self.root / "codex-replacement"
+        self._copy_native_executable(replacement)
+        original_digest = self.installer.secure_dependency_digest
+        replaced = False
+
+        def replace_before_codex_hash(path: Path, label: str, **kwargs: object) -> str:
+            nonlocal replaced
+            if label == "codex executable" and not replaced:
+                replaced = True
+                os.replace(replacement, path)
+            return original_digest(path, label, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, self.environment, clear=False),
+            mock.patch.object(
+                self.installer,
+                "secure_dependency_digest",
+                side_effect=replace_before_codex_hash,
+            ),
+            self.assertRaisesRegex(RuntimeError, "changed before hashing"),
+        ):
+            self.installer.main(self.install_arguments())
+
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.bin_dir.exists())
 
     def test_legacy_absent_rc_provenance_survives_migration(self) -> None:
         """An old install-created RC must be removed after migrate/uninstall."""

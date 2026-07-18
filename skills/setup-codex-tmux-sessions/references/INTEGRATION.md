@@ -42,7 +42,7 @@ Treat that exact path as the account-specific launcher. PATH order is not an acc
 
 Before the first mutation in a workflow, run the exact launcher with `doctor` and confirm the displayed configuration, `codex_binary`, `codex_home`, Codex launcher, and session prefix with the user. `doctor` preflights the pinned Codex binary and home but is diagnostic output for a person, not a stable machine-readable format.
 
-The supported runtime requires Python **3.11 or later** and tmux **2.6 or later**. Codex CLI support for `-C` and `resume` is an installation assumption: the installer and `doctor` do not execute or probe either capability, because doing so could create or alter user-visible Codex state. `doctor` remains a human diagnostic, not an automation capability probe.
+The supported runtime requires Python **3.11 or later** and tmux **3.1c or later**. Older upstream tmux releases are refused so the supported range does not include CVE-2020-27347; the version probe cannot authenticate an older vendor backport. Production Python hops use `-I`: the bootstrap installer, generated manager shim, tmux launch-gate child, and uninstaller manager subprocess ignore `PYTHONPATH` and a `sitecustomize` module supplied through it. Codex CLI support for `-C` and `resume` is an installation assumption: the installer and `doctor` do not execute or probe either capability, because doing so could create or alter user-visible Codex state. `doctor` remains a human diagnostic, not an automation capability probe.
 
 ## Supported process interface
 
@@ -208,14 +208,18 @@ A read-only inventory integration may invoke only `list --json-v1`, `--status NA
 
 Pass all workspace-policy entries and each `start` project as raw `str` values, never as `Path` objects: constructing a `Path` can already discard a spelling such as `/./`. The adapter rejects non-absolute, noncanonical, `~`, symlink, and `/./` forms before resolving the project, then enforces path-component-aware containment in `approved_workspace_roots` or exact equality in `approved_projects`. It rejects filesystem root and the canonical current-user home as either policy entries or projects; approve a narrower project root such as `/work/acme` instead. It fails closed when neither policy is supplied.
 
-Vendor the bundled reference beside the calling skill's actual Python script; the installed skill's `references/` directory is documentation, not an import package. Set both variables to absolute directories. The script run directly by the caller must live in `CALLER_SCRIPTS_DIR`, so Python places that directory on `sys.path` and the import below works without making the skill a package:
+The adapter validates the launcher and every component of each approved or requested project through no-follow directory descriptors. Each component must be owned by root or the invoking user and must not be group- or world-writable. On macOS it rejects every descriptor-bound extended ACL **allow** entry, including read/search-only grants, while accepting deny-only entries; it fails closed if descriptor ACL inspection is unavailable or errors. The only ancestor exception is a root-owned sticky directory (such as `/tmp`); it does not apply to the final launcher or project directory. This is a local trust policy, not isolation from the invoking user or root.
+
+Vendor the bundled reference beside the calling skill's actual Python script; the installed skill's `references/` directory is documentation, not an import package. Set both variables to absolute directories. Run both the vendoring command and the caller with `python3 -I`; the caller must load the adjacent copied file by its explicit canonical `__file__` path, never through ambient module search:
 
 ```sh
 MANAGER_SKILL_DIR="/absolute/path/to/setup-codex-tmux-sessions"
 CALLER_SCRIPTS_DIR="/absolute/path/to/your-skill/scripts"
-python3 - "$MANAGER_SKILL_DIR" "$CALLER_SCRIPTS_DIR" <<'PY'
+python3 -I - "$MANAGER_SKILL_DIR" "$CALLER_SCRIPTS_DIR" <<'PY'
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -226,7 +230,120 @@ if sys.version_info < (3, 11):
     raise SystemExit("Python 3.11 or later is required")
 
 
-def canonical_existing_dir(raw: str, label: str) -> Path:
+def directory_open_flags() -> int:
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise SystemExit("secure directory operations are unavailable")
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def darwin_acl_has_unsafe_allow_entries(descriptor: int) -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        get_acl = libc.acl_get_fd_np
+        get_entry = libc.acl_get_entry
+        get_tag_type = libc.acl_get_tag_type
+        validate_acl = libc.acl_valid
+        free_acl = libc.acl_free
+        get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+        get_acl.restype = ctypes.c_void_p
+        get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        get_entry.restype = ctypes.c_int
+        get_tag_type.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+        get_tag_type.restype = ctypes.c_int
+        validate_acl.argtypes = (ctypes.c_void_p,)
+        validate_acl.restype = ctypes.c_int
+        free_acl.argtypes = (ctypes.c_void_p,)
+        free_acl.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        acl = get_acl(descriptor, 0x100)  # ACL_TYPE_EXTENDED from <sys/acl.h>
+        if not acl:
+            error_number = ctypes.get_errno()
+            if error_number == errno.ENOENT:
+                return False
+            raise OSError(error_number, "acl_get_fd_np failed")
+        try:
+            ctypes.set_errno(0)
+            if validate_acl(acl) != 0:
+                raise OSError(ctypes.get_errno(), "acl_valid failed")
+            entry = ctypes.c_void_p()
+            entry_selector = 0  # ACL_FIRST_ENTRY
+            entry_count = 0
+            while True:
+                if entry_count >= 4096:
+                    raise OSError(errno.E2BIG, "extended ACL contains too many entries")
+                ctypes.set_errno(0)
+                result = get_entry(acl, entry_selector, ctypes.byref(entry))
+                if result == -1:
+                    if entry_selector == -1 and ctypes.get_errno() == errno.EINVAL:
+                        return False
+                    raise OSError(ctypes.get_errno(), "acl_get_entry failed")
+                if result != 0:
+                    raise OSError(ctypes.get_errno(), "acl_get_entry failed")
+                entry_count += 1
+                entry_selector = -1  # ACL_NEXT_ENTRY
+                tag = ctypes.c_int()
+                ctypes.set_errno(0)
+                if get_tag_type(entry, ctypes.byref(tag)) != 0:
+                    raise OSError(ctypes.get_errno(), "acl_get_tag_type failed")
+                if tag.value == 2:  # ACL_EXTENDED_DENY
+                    continue
+                if tag.value == 1:  # ACL_EXTENDED_ALLOW
+                    return True
+                raise OSError(errno.EINVAL, "unsupported extended ACL entry")
+        finally:
+            ctypes.set_errno(0)
+            if free_acl(acl) != 0:
+                raise OSError(ctypes.get_errno(), "acl_free failed")
+    except (AttributeError, OSError) as exc:
+        raise SystemExit("Darwin ACL inspection is unavailable") from exc
+
+
+def validate_directory(
+    descriptor: int, metadata: os.stat_result, *, final: bool, label: str
+) -> None:
+    mode = stat.S_IMODE(metadata.st_mode)
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in {0, os.getuid()}:
+        raise SystemExit(f"{label} path is unsafe")
+    writable_by_others = bool(mode & 0o022)
+    root_sticky_ancestor = not final and metadata.st_uid == 0 and bool(mode & stat.S_ISVTX)
+    if writable_by_others and not root_sticky_ancestor:
+        raise SystemExit(f"{label} path is writable by another account")
+    if darwin_acl_has_unsafe_allow_entries(descriptor):
+        raise SystemExit(f"{label} has an unsafe extended ACL")
+
+
+def open_trusted_directory(path: Path, *, label: str) -> int:
+    if not path.is_absolute():
+        raise SystemExit(f"{label} path must be absolute")
+    try:
+        current_fd = os.open(path.anchor, directory_open_flags())
+    except OSError as exc:
+        raise SystemExit(f"{label} path is unavailable") from exc
+    try:
+        descendants = path.parts[1:]
+        if not descendants:
+            validate_directory(current_fd, os.fstat(current_fd), final=True, label=label)
+            return current_fd
+        for index, name in enumerate(descendants):
+            try:
+                next_fd = os.open(name, directory_open_flags(), dir_fd=current_fd)
+            except OSError as exc:
+                raise SystemExit(f"{label} path is unsafe") from exc
+            os.close(current_fd)
+            current_fd = next_fd
+            validate_directory(
+                current_fd, os.fstat(current_fd),
+                final=index == len(descendants) - 1, label=label,
+            )
+        return current_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
+
+
+def canonical_existing_dir(raw: str, *, label: str) -> Path:
     supplied = Path(raw)
     if not supplied.is_absolute():
         raise SystemExit(f"{label} must be an absolute canonical directory")
@@ -236,93 +353,151 @@ def canonical_existing_dir(raw: str, label: str) -> Path:
         raise SystemExit(f"{label} is unavailable") from exc
     if str(supplied) != raw or supplied != resolved or not resolved.is_dir():
         raise SystemExit(f"{label} must be an existing canonical directory")
+    descriptor = open_trusted_directory(resolved, label=label)
+    os.close(descriptor)
     return resolved
 
 
-def pread_regular(path: Path) -> bytes:
+def open_trusted_child_directory(parent_fd: int, name: str, path: Path, label: str) -> int:
+    try:
+        descriptor = os.open(name, directory_open_flags(), dir_fd=parent_fd)
+    except OSError as exc:
+        raise SystemExit(f"{label} path is unsafe") from exc
+    try:
+        validate_directory(descriptor, os.fstat(descriptor), final=True, label=label)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def pread_regular(directory_fd: int, name: str, label: str) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     if not hasattr(os, "O_NOFOLLOW"):
         raise SystemExit("secure no-follow reads are unavailable")
-    descriptor = os.open(path, flags | os.O_NOFOLLOW)
+    descriptor = os.open(name, flags | os.O_NOFOLLOW, dir_fd=directory_fd)
     try:
         before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise SystemExit(f"source is not a regular file: {path}")
+        mode = stat.S_IMODE(before.st_mode)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid not in {0, os.getuid()}
+            or mode & 0o022
+        ):
+            raise SystemExit(f"source is not a trusted regular file: {label}")
+        if darwin_acl_has_unsafe_allow_entries(descriptor):
+            raise SystemExit(f"source has an unsafe extended ACL: {label}")
         chunks: list[bytes] = []
         while chunk := os.read(descriptor, 1024 * 1024):
             chunks.append(chunk)
         after = os.fstat(descriptor)
     finally:
         os.close(descriptor)
-    current = os.lstat(path)
+    current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
     if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) or identity != (
         current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns
     ):
-        raise SystemExit(f"source changed while reading: {path}")
+        raise SystemExit(f"source changed while reading: {label}")
     return b"".join(chunks)
 
 
-manager = canonical_existing_dir(sys.argv[1], "MANAGER_SKILL_DIR")
-caller_scripts = canonical_existing_dir(sys.argv[2], "CALLER_SCRIPTS_DIR")
-sources = {
-    caller_scripts / "codex_tmux_integration_adapter.py": pread_regular(
-        manager / "references" / "integration_adapter.py"
-    ),
-    caller_scripts / "LICENSE.codex-tmux-session-manager": pread_regular(
-        manager / "LICENSE"
-    ),
-}
-for destination in sources:
-    try:
-        existing = os.lstat(destination)
-    except FileNotFoundError:
-        continue
-    kind = "symlink" if stat.S_ISLNK(existing.st_mode) else "existing file"
-    raise SystemExit(f"refusing to replace {kind}: {destination}")
-
-created: dict[Path, tuple[int, tuple[int, int]]] = {}
+manager = canonical_existing_dir(sys.argv[1], label="MANAGER_SKILL_DIR")
+caller_scripts = canonical_existing_dir(sys.argv[2], label="CALLER_SCRIPTS_DIR")
+manager_fd = open_trusted_directory(manager, label="MANAGER_SKILL_DIR")
+caller_fd = open_trusted_directory(caller_scripts, label="CALLER_SCRIPTS_DIR")
 try:
-    for destination in sources:
-        descriptor = os.open(
-            destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
-            0o644,
-        )
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise SystemExit(f"destination is not a regular file: {destination}")
-        created[destination] = (descriptor, (metadata.st_dev, metadata.st_ino))
-        os.fchmod(descriptor, 0o644)
+    references_fd = open_trusted_child_directory(
+        manager_fd, "references", manager / "references", "manager references"
+    )
+    try:
+        sources = {
+            "codex_tmux_integration_adapter.py": pread_regular(
+                references_fd, "integration_adapter.py", "integration adapter"
+            ),
+            "LICENSE.codex-tmux-session-manager": pread_regular(
+                manager_fd, "LICENSE", "license"
+            ),
+        }
+    finally:
+        os.close(references_fd)
+
     for destination, contents in sources.items():
-        descriptor, _ = created[destination]
-        offset = 0
-        while offset < len(contents):
-            offset += os.write(descriptor, contents[offset:])
-        os.fsync(descriptor)
-except BaseException:
-    for descriptor, _ in created.values():
-        os.close(descriptor)
-    for destination, (_, identity) in created.items():
+        print(f"source {destination} sha256={hashlib.sha256(contents).hexdigest()}")
+
+    for destination in sources:
         try:
-            current = os.lstat(destination)
-            if stat.S_ISREG(current.st_mode) and (current.st_dev, current.st_ino) == identity:
-                os.unlink(destination)
+            existing = os.stat(destination, dir_fd=caller_fd, follow_symlinks=False)
         except FileNotFoundError:
-            pass
-    raise
-else:
-    for descriptor, _ in created.values():
-        os.close(descriptor)
-for destination, contents in sources.items():
-    print(f"created {destination} sha256={hashlib.sha256(contents).hexdigest()}")
+            continue
+        kind = "symlink" if stat.S_ISLNK(existing.st_mode) else "existing file"
+        raise SystemExit(f"refusing to replace {kind}: {destination}")
+
+    created: dict[str, tuple[int, tuple[int, int]]] = {}
+    try:
+        for destination in sources:
+            descriptor = os.open(
+                destination,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                0o644,
+                dir_fd=caller_fd,
+            )
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise SystemExit(f"destination is not a regular file: {destination}")
+            created[destination] = (descriptor, (metadata.st_dev, metadata.st_ino))
+            os.fchmod(descriptor, 0o644)
+        for destination, contents in sources.items():
+            descriptor, _ = created[destination]
+            offset = 0
+            while offset < len(contents):
+                offset += os.write(descriptor, contents[offset:])
+            os.fsync(descriptor)
+    except BaseException:
+        for descriptor, _ in created.values():
+            os.close(descriptor)
+        for destination, (_, identity) in created.items():
+            try:
+                current = os.stat(destination, dir_fd=caller_fd, follow_symlinks=False)
+                if stat.S_ISREG(current.st_mode) and (current.st_dev, current.st_ino) == identity:
+                    os.unlink(destination, dir_fd=caller_fd)
+            except FileNotFoundError:
+                pass
+        raise
+    else:
+        for descriptor, _ in created.values():
+            os.close(descriptor)
+    for destination, contents in sources.items():
+        print(f"created {destination} sha256={hashlib.sha256(contents).hexdigest()}")
+finally:
+    os.close(manager_fd)
+    os.close(caller_fd)
 PY
 ```
 
-This is an install-only procedure: it pre-reads both regular source files, refuses any existing destination including a dangling symlink, creates both destinations exclusively with mode `0644`, and rolls back only same-invocation files after a partial failure. It never updates or clobbers either file. For an update, first compare the printed digests and review the new source and license. Obtain explicit approval to remove or replace each exact destination, perform that approved removal outside this procedure, then rerun it; never automate replacement. Run the caller script directly (for example, `python3 /absolute/path/to/your-skill/scripts/start_review.py`) and import the adjacent copied module—not an ambient `integration_adapter` module. A real caller uses it only after obtaining that approval:
+This is an install-only procedure: it validates every source and destination ancestor with the same root/current-user ownership and mode policy, and on macOS rejects extended ACL allow entries through those same directory and source-file descriptors. It therefore fails closed if descriptor ACL inspection is unavailable, refuses unsafe writable ancestors, and continues to operate in the originally validated directory if a pathname is swapped later. It pre-reads both regular source files, prints their SHA-256 digests before refusing any existing destination (including a dangling symlink), creates both destinations exclusively with mode `0644`, and rolls back only same-invocation files after a partial failure. It never updates or clobbers either file. For an update, compare the printed source digests and review the new source and license. Obtain explicit approval to remove or replace each exact destination, perform that approved removal outside this procedure, then rerun it; never automate replacement. Run the caller with `python3 -I` and load the adjacent copied module by canonical `__file__` path—not through an ambient `integration_adapter` module. A real caller uses it only after obtaining that approval:
 
 ```python
-from codex_tmux_integration_adapter import LocalStartAdapter
+import importlib.util
+from pathlib import Path
+import sys
+
+caller_file = Path(__file__)
+if not caller_file.is_absolute() or str(caller_file) != __file__:
+    raise RuntimeError("caller must be invoked by its absolute canonical path")
+caller_file = caller_file.resolve(strict=True)
+if str(caller_file) != __file__:
+    raise RuntimeError("caller path must not contain symlinks or aliases")
+adapter_path = caller_file.with_name("codex_tmux_integration_adapter.py")
+adapter_spec = importlib.util.spec_from_file_location(
+    "codex_tmux_integration_adapter", adapter_path
+)
+if adapter_spec is None or adapter_spec.loader is None:
+    raise RuntimeError("unable to load the adjacent integration adapter")
+adapter_module = importlib.util.module_from_spec(adapter_spec)
+sys.modules[adapter_spec.name] = adapter_module
+adapter_spec.loader.exec_module(adapter_module)
+LocalStartAdapter = adapter_module.LocalStartAdapter
 
 approved_workspace = "/absolute/canonical/workspace"
 approved_profile = ("--model", "reviewed")
@@ -340,7 +515,7 @@ result = adapter.start(
 
 For a non-idempotent start, its exact command sequence is **version -> namespace -> pre-status -> start -> post-status**. On an already-managed same-path name it stops after pre-status; that idempotence result cannot establish that a prior invocation used the same argv. The adapter invokes no shell and accepts only its constructor's approved argument profiles.
 
-The portable core owns registry mutation. Its registry directory is mode `0700`; lock and record files are mode `0600`. Mutations take an exclusive lock, write records by atomic replacement, revalidate configuration identity, and use per-session ownership guards. A private `.gate-<32hex>` allowlist entry holds a new pane until its ownership marker and durable record are committed. Its one-byte protocol is `0` (parent preparing), `1` (ownership and record committed), then `2` (child validated and acknowledged). The parent downgrades the gate from exclusive to shared lock after publishing `1`; the child takes a shared lock, validates the exact owner/mode/link/inode plus launcher and directory, writes and syncs `2`, then removes the gate through the validated directory descriptor.
+The portable core owns registry mutation. Its registry directory is mode `0700`; lock and record files are mode `0600`. Mutations take an exclusive lock, write records by atomic replacement, revalidate configuration identity, and use per-session ownership guards. A private `.gate-<32hex>` allowlist entry holds a new pane until its ownership marker and durable record are committed. Its one-byte protocol is `0` (parent preparing), `1` (ownership and record committed), then `2` (child validated and acknowledged). The parent downgrades the gate from exclusive to shared lock after publishing `1`; the child takes a shared lock, validates the exact owner/mode/link/inode plus the pinned launcher and native Codex path/digests and bound directory, writes and syncs `2`, then removes the gate through the validated directory descriptor.
 
 Every launch-capable runtime path holds a nonblocking shared launch-admission lock, derived from the canonical configuration directory, from before registry creation through gate acknowledgement. Install and uninstall hold the same stable lock exclusively and revalidate configuration identity after admission. An existing admitted launch therefore completes before an installation change begins, while a new launch during that change fails fast instead of waiting in a synchronous tmux hook. `stop-all` does not take the admission lock. Third-party callers must use the installed process interface and must not open, replace, or attempt to coordinate through the operation-lock or registry files directly.
 
@@ -352,9 +527,9 @@ The session guard uses a non-user-option tmux session environment name so a wind
 
 ## Re-pin dependencies after upgrades
 
-The installer records SHA-256 pins for the running Python interpreter, `tmux`, the standalone Codex CLI, and the installed launcher. Before manager work touches tmux, the runtime verifies those pins and detects dependency drift or replacement. This reduces ordinary PATH substitution and time-of-check/time-of-use mistakes, but it is a cooperative TOCTOU reduction, not isolation from a process running as the same user or from a privileged user. The Python interpreter is part of the TCB before its own self-check can run. When group writers are not trusted, install under private, non-group-writable prefixes and use separate operating-system identities for an adversarial boundary.
+The installer records SHA-256 pins for the running Python interpreter, `tmux`, the resolved native Codex runtime, and the installed launcher. `--codex-bin` may name that native Mach-O/ELF executable directly or the recognized official `@openai/codex` `bin/codex.js` wrapper, which is resolved without executing it to its host-native runtime; arbitrary wrappers are rejected. Before manager work touches tmux, the runtime verifies those pins and detects dependency drift or replacement. This reduces ordinary PATH substitution and time-of-check/time-of-use mistakes, but it is a cooperative TOCTOU reduction, not isolation from a process running as the same user or from a privileged user. The Python interpreter is part of the TCB before its own self-check can run. When group writers are not trusted, install under private, non-group-writable prefixes and use separate operating-system identities for an adversarial boundary.
 
-A Homebrew, pyenv, npm, Python, tmux, Codex, or launcher upgrade can legitimately change a pinned file. If `doctor` reports drift or a missing executable after such an upgrade, use a fresh reviewed release checkout and rerun the installer for the same configuration scope to re-pin current executable paths. Preview first:
+A Homebrew, pyenv, npm, Python, tmux, Codex, or launcher upgrade can legitimately change a pinned file. If `doctor` reports drift or a missing executable after such an upgrade, use a fresh reviewed release checkout and rerun the installer for the same configuration scope to re-pin current executable paths. The `./install.sh` commands below run their installer with `python3 -I`. Preview first:
 
 ```sh
 command -v codex
@@ -374,7 +549,26 @@ For a non-default installation, run under its pinned `CODEX_HOME` and pass its e
 Use the reference adapter after the caller has approved the workspace and argument profile. It performs the complete version, namespace, pre-status, start, and post-status sequence and returns only a verified live result:
 
 ```python
-from codex_tmux_integration_adapter import LocalStartAdapter
+import importlib.util
+from pathlib import Path
+import sys
+
+caller_file = Path(__file__)
+if not caller_file.is_absolute() or str(caller_file) != __file__:
+    raise RuntimeError("caller must be invoked by its absolute canonical path")
+caller_file = caller_file.resolve(strict=True)
+if str(caller_file) != __file__:
+    raise RuntimeError("caller path must not contain symlinks or aliases")
+adapter_path = caller_file.with_name("codex_tmux_integration_adapter.py")
+adapter_spec = importlib.util.spec_from_file_location(
+    "codex_tmux_integration_adapter", adapter_path
+)
+if adapter_spec is None or adapter_spec.loader is None:
+    raise RuntimeError("unable to load the adjacent integration adapter")
+adapter_module = importlib.util.module_from_spec(adapter_spec)
+sys.modules[adapter_spec.name] = adapter_module
+adapter_spec.loader.exec_module(adapter_module)
+LocalStartAdapter = adapter_module.LocalStartAdapter
 
 adapter = LocalStartAdapter(
     "/absolute/canonical/path/to/codex-tmux",

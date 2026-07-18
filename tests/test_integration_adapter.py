@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -201,6 +202,85 @@ class IntegrationAdapterTests(unittest.TestCase):
         self.assertNotIn("secret-output-must-not-leak", str(raised.exception))
         self.assertNotIn("start", [argv[0] for argv in self._read_argv()])
 
+    def test_strict_json_contract_rejects_duplicate_drift_and_unknown_fields(
+        self,
+    ) -> None:
+        adapter = self._adapter()
+        with self.assertRaises(self.adapter_module.ProtocolError):
+            adapter._read_json('{"schema_version":1,"schema_version":1}', "status")
+
+        namespace = self.adapter_module.Namespace(
+            manager_id="reviewed-manager", session_prefix="scope"
+        )
+        envelope = {
+            "schema_version": 1,
+            "manager_version": "0.2.7",
+            "namespace": {
+                "manager_id": namespace.manager_id,
+                "session_prefix": namespace.session_prefix,
+            },
+        }
+        invalid_envelopes = (
+            {**envelope, "schema_version": True},
+            {**envelope, "manager_version": "0.2.8"},
+            {
+                **envelope,
+                "namespace": {
+                    "manager_id": namespace.manager_id,
+                    "session_prefix": "scope",
+                    "unexpected": "value",
+                },
+            },
+        )
+        for payload in invalid_envelopes:
+            with self.subTest(payload=payload):
+                with self.assertRaises(self.adapter_module.ProtocolError):
+                    adapter._validate_envelope(
+                        payload,
+                        "0.2.7",
+                        {"schema_version", "manager_version", "namespace"},
+                    )
+
+        invalid_sessions = (
+            {"name": "vendor-skill-task", "status": "unknown"},
+            {
+                "name": "vendor-skill-task",
+                "status": "absent",
+                "unexpected": "value",
+            },
+            {
+                "name": "vendor-skill-task",
+                "status": "managed",
+                "state": "closed",
+                "path": str(self.project),
+            },
+            {
+                "name": "vendor-skill-task",
+                "status": "managed",
+                "state": "detached",
+                "path": str(self.project) + "/../project",
+            },
+        )
+        for session in invalid_sessions:
+            payload = {**envelope, "session": session}
+            with self.subTest(session=session):
+                with mock.patch.object(
+                    adapter, "_run_checked", return_value=json.dumps(payload)
+                ):
+                    with self.assertRaises(self.adapter_module.ProtocolError):
+                        adapter._read_status("vendor-skill-task", "0.2.7", namespace)
+
+        drifted = {
+            **envelope,
+            "namespace": {"manager_id": "another-manager", "session_prefix": "scope"},
+            "session": {"name": "vendor-skill-task", "status": "absent"},
+        }
+        with mock.patch.object(
+            adapter, "_run_checked", return_value=json.dumps(drifted)
+        ):
+            with self.assertRaises(self.adapter_module.ProtocolError):
+                adapter._read_status("vendor-skill-task", "0.2.7", namespace)
+
     def test_timeout_reconciles_to_the_verified_managed_session(self) -> None:
         self._set_state({"start_mode": "timeout"})
         with mock.patch.dict(os.environ, self._environment(), clear=False):
@@ -217,6 +297,86 @@ class IntegrationAdapterTests(unittest.TestCase):
             self._read_argv()[-1], ["--status", "vendor-skill-task", "--json-v1"]
         )
 
+    def test_interrupt_during_start_still_reconciles_the_fifth_command(self) -> None:
+        adapter = self._adapter()
+        original_run = adapter._run
+        calls: list[tuple[str, ...]] = []
+
+        def interrupt_after_mutation(argv: tuple[str, ...]) -> object:
+            calls.append(argv)
+            if argv[1:2] == ("start",):
+                self._set_state(
+                    {
+                        "entry": {
+                            "name": "vendor-skill-task",
+                            "status": "managed",
+                            "state": "detached",
+                            "path": str(self.project),
+                        }
+                    }
+                )
+                raise KeyboardInterrupt
+            return original_run(argv)
+
+        with mock.patch.dict(os.environ, self._environment(), clear=False):
+            with mock.patch.object(
+                adapter, "_run", side_effect=interrupt_after_mutation
+            ):
+                result = adapter.start("vendor-skill-task", str(self.project))
+
+        self.assertFalse(result.start_acknowledged)
+        self.assertFalse(result.idempotent)
+        self.assertEqual(
+            calls,
+            [
+                (str(self.launcher), "--version"),
+                (str(self.launcher), "--namespace", "--json-v1"),
+                (str(self.launcher), "--status", "vendor-skill-task", "--json-v1"),
+                (
+                    str(self.launcher),
+                    "start",
+                    "vendor-skill-task",
+                    str(self.project),
+                    "--",
+                ),
+                (str(self.launcher), "--status", "vendor-skill-task", "--json-v1"),
+            ],
+        )
+
+    def test_portable_extended_acl_rejection_fails_closed(self) -> None:
+        with mock.patch.object(self.adapter_module.sys, "platform", "darwin"):
+            with mock.patch.object(
+                self.adapter_module,
+                "_darwin_acl_has_unsafe_allow_entries",
+                return_value=True,
+            ) as checked:
+                with self.assertRaises(self.adapter_module.ValidationError):
+                    self._adapter()
+        self.assertTrue(checked.called)
+
+    def test_adapter_rejects_python_below_the_documented_minimum(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "integration_adapter_below_minimum", REPOSITORY / "integration_adapter.py"
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "version_info", (3, 10, 99)):
+            with self.assertRaisesRegex(RuntimeError, "Python 3.11"):
+                spec.loader.exec_module(module)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS extended ACLs")
+    def test_darwin_extended_acl_is_rejected(self) -> None:
+        subprocess.run(
+            ["/bin/chmod", "+a", "everyone allow add_file,delete", str(self.project)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        with mock.patch.dict(os.environ, self._environment(), clear=False):
+            with self.assertRaises(self.adapter_module.ValidationError):
+                self._adapter().start("vendor-skill-task", str(self.project))
+
     def test_launcher_replacement_after_selection_is_rejected(self) -> None:
         adapter = self._adapter()
         replacement = self.root / "replacement-launcher"
@@ -227,6 +387,26 @@ class IntegrationAdapterTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self._environment(), clear=False):
             with self.assertRaises(self.adapter_module.ValidationError):
                 adapter.start("vendor-skill-task", str(self.project))
+
+        self.assertFalse(self.log.exists())
+
+    def test_unsafe_launcher_and_project_ancestors_are_rejected(self) -> None:
+        unsafe = self.root / "unsafe-ancestor"
+        unsafe.mkdir()
+        unsafe.chmod(0o777)
+        unsafe_launcher = unsafe / "fake-codex-tmux"
+        unsafe_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        unsafe_launcher.chmod(0o700)
+        unsafe_project = unsafe / "project"
+        unsafe_project.mkdir(mode=0o700)
+
+        with self.assertRaises(self.adapter_module.ValidationError):
+            self.adapter_module.LocalStartAdapter(
+                str(unsafe_launcher), approved_projects=[str(self.project)]
+            )
+        with mock.patch.dict(os.environ, self._environment(), clear=False):
+            with self.assertRaises(self.adapter_module.ValidationError):
+                self._adapter().start("vendor-skill-task", str(unsafe_project))
 
         self.assertFalse(self.log.exists())
 

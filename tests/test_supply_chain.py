@@ -154,20 +154,40 @@ class SupplyChainMetadataTests(unittest.TestCase):
         self.assertNotIn("actionlint@v", workflow)
         self.assertIn("GOSUMDB: sum.golang.org", workflow)
         self.assertIn("GOTOOLCHAIN: local", workflow)
+        self.assertIn(
+            "actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0\n"
+            "        with:\n"
+            '          go-version: "1.25.12"\n'
+            "          check-latest: false",
+            workflow,
+        )
         self.assertEqual(
             workflow.count("actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca"),
             2,
         )
+        self.assertEqual(
+            workflow.count('python -m venv --copies "$ci_python_root/venv"'),
+            2,
+        )
+        self.assertEqual(workflow.count('test ! -L "$ci_python"'), 2)
+        self.assertEqual(
+            workflow.count('"validate_dependency_executable"'),
+            2,
+        )
+        self.assertEqual(
+            workflow.count('"$ci_python_root/venv/bin" >> "$GITHUB_PATH"'),
+            2,
+        )
         self.assertIn(
-            "b17cd170a94d7b58c0698752e1f4f263ab6dc47425230df7e53a6435cc7cd7e8",
+            "918f7220447bef33a1902d4faff05317afd9db4ae1c9971bef5c787ac6c88386",
             workflow,
         )
-        self.assertIn('test "$(tmux -V)" = "tmux 2.6"', workflow)
+        self.assertIn('test "$(tmux -V)" = "tmux 3.1c"', workflow)
         self.assertIn("needs: [quality, test, minimum_tmux]", workflow)
 
 
 class MinimumTmuxCompatibilityTests(unittest.TestCase):
-    """Exercise core manager lifecycle commands on the actual tmux 2.6 binary."""
+    """Exercise core manager lifecycle commands on the actual tmux 3.1c binary."""
 
     def setUp(self) -> None:
         configured = os.environ.get("CODEX_TMUX_MINIMUM_BINARY")
@@ -184,7 +204,7 @@ class MinimumTmuxCompatibilityTests(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout, "tmux 2.6\n")
+        self.assertEqual(version.stdout, "tmux 3.1c\n")
 
         self.temporary_directory = tempfile.TemporaryDirectory(
             prefix="codex-tmux-minimum-test-"
@@ -197,7 +217,7 @@ class MinimumTmuxCompatibilityTests(unittest.TestCase):
         self.home.mkdir()
         self.project = self.root / "project"
         self.project.mkdir()
-        self.socket_name = "ctm26_" + uuid.uuid4().hex[:18]
+        self.socket_name = "ctm31c_" + uuid.uuid4().hex[:17]
         self.tmux_shim = self.root / "tmux-isolated"
         self._write_executable(
             self.tmux_shim,
@@ -298,7 +318,7 @@ class MinimumTmuxCompatibilityTests(unittest.TestCase):
         self.assertIn("compat", listed.stdout)
         doctor = self.manager("doctor")
         self.assertEqual(doctor.returncode, 0, doctor.stderr)
-        self.assertIn("tmux 2.6", doctor.stdout)
+        self.assertIn("tmux 3.1c", doctor.stdout)
         stopped = self.manager("stop", "compat")
         self.assertEqual(stopped.returncode, 0, stopped.stderr)
         closed = self.manager("list")

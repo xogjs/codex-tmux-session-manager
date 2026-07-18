@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -147,7 +148,7 @@ class PublicMetadataTests(unittest.TestCase):
             "removes any unlocked gate whose state is valid `0`, `1`, or `2`",
             "Re-pin dependencies after upgrades",
             "Python **3.11 or later**",
-            "tmux **2.6 or later**",
+            "tmux **3.1c or later**",
             "Codex CLI support for `-C` and `resume` is an installation assumption",
             "human diagnostic, not an automation capability probe",
             "supplied `DIR` itself must be an absolute canonical existing directory",
@@ -161,19 +162,21 @@ class PublicMetadataTests(unittest.TestCase):
             "`LocalStartAdapter.start` can create a detached Codex session",
             'MANAGER_SKILL_DIR="/absolute/path/to/setup-codex-tmux-sessions"',
             'CALLER_SCRIPTS_DIR="/absolute/path/to/your-skill/scripts"',
-            'manager / "LICENSE"',
-            "from codex_tmux_integration_adapter import LocalStartAdapter",
+            'manager_fd, "LICENSE", "license"',
             "os.O_WRONLY | os.O_CREAT | os.O_EXCL",
             "refusing to replace {kind}",
             "dangling symlink",
             "rolls back only same-invocation files",
             "Obtain explicit approval to remove or replace each exact destination",
             "version -> namespace -> pre-status -> start -> post-status",
-            "records SHA-256 pins for the running Python interpreter, `tmux`, the standalone Codex CLI, and the installed launcher",
+            "records SHA-256 pins for the running Python interpreter, `tmux`, the resolved native Codex runtime, and the installed launcher",
             "detects dependency drift or replacement",
             "Python interpreter is part of the TCB before its own self-check can run",
             "cooperative TOCTOU reduction",
             "private, non-group-writable prefixes",
+            "extended ACL",
+            "python3 -I -",
+            "spec_from_file_location",
         )
         for phrase in required_phrases:
             with self.subTest(phrase=phrase):
@@ -221,18 +224,39 @@ class PublicMetadataTests(unittest.TestCase):
         self.assertNotIn("$MANAGER_SKILL/references", self.integration)
         self.assertNotIn("your_skill.vendor", self.integration)
 
+    def test_python_startup_isolation_is_documented(self) -> None:
+        install_sh = (REPOSITORY / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("exec python3 -I ", install_sh)
+
+        for document in (
+            REPOSITORY / "README.md",
+            SKILL / "SKILL.md",
+            INTEGRATION,
+            SKILL_INTEGRATION,
+            REPOSITORY / "MIGRATION.md",
+            REPOSITORY / "CHANGELOG.md",
+            REPOSITORY / "SECURITY.md",
+        ):
+            with self.subTest(document=document.name):
+                self.assertIn("`-I`", document.read_text(encoding="utf-8"))
+
     def test_vendoring_contract_uses_no_clobber_exclusive_create(self) -> None:
         self.assertNotIn('cp "$MANAGER_SKILL_DIR', self.integration)
         self.assertIn("os.O_CREAT | os.O_EXCL", self.integration)
         self.assertIn("os.O_NOFOLLOW", self.integration)
+        self.assertIn("dir_fd=caller_fd", self.integration)
+        self.assertIn("open_trusted_directory", self.integration)
         self.assertIn("os.fchmod(descriptor, 0o644)", self.integration)
         self.assertIn("os.fsync(descriptor)", self.integration)
-        self.assertIn("os.lstat(destination)", self.integration)
+        self.assertIn(
+            "os.stat(destination, dir_fd=caller_fd, follow_symlinks=False)",
+            self.integration,
+        )
         self.assertIn("never automate replacement", self.integration)
 
     def _vendoring_snippet(self) -> str:
         match = re.search(
-            r'python3 - "\$MANAGER_SKILL_DIR" "\$CALLER_SCRIPTS_DIR" <<\'PY\'\n'
+            r'python3 -I - "\$MANAGER_SKILL_DIR" "\$CALLER_SCRIPTS_DIR" <<\'PY\'\n'
             r"(?P<snippet>.*?)\nPY",
             self.integration,
             re.DOTALL,
@@ -265,7 +289,7 @@ class PublicMetadataTests(unittest.TestCase):
         self, snippet: str, manager: Path, caller: Path
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-c", snippet, str(manager), str(caller)],
+            [sys.executable, "-I", "-c", snippet, str(manager), str(caller)],
             check=False,
             text=True,
             capture_output=True,
@@ -289,6 +313,14 @@ class PublicMetadataTests(unittest.TestCase):
 
         second = self._run_vendoring_snippet(snippet, manager, caller)
         self.assertNotEqual(second.returncode, 0)
+        self.assertIn(
+            f"source codex_tmux_integration_adapter.py sha256={__import__('hashlib').sha256(adapter).hexdigest()}",
+            second.stdout,
+        )
+        self.assertIn(
+            f"source LICENSE.codex-tmux-session-manager sha256={__import__('hashlib').sha256(license_text).hexdigest()}",
+            second.stdout,
+        )
         self.assertEqual(adapter_destination.read_bytes(), adapter)
         self.assertEqual(license_destination.read_bytes(), license_text)
 
@@ -325,25 +357,169 @@ class PublicMetadataTests(unittest.TestCase):
         snippet = self._vendoring_snippet()
         injected_failure = """
 _original_open = os.open
-def _fail_second_destination(path, flags, mode=0o777):
+def _fail_second_destination(path, flags, mode=0o777, *, dir_fd=None):
     if Path(path).name == "LICENSE.codex-tmux-session-manager" and flags & os.O_CREAT:
         raise FileExistsError("injected second-destination failure")
     if flags & os.O_CREAT:
-        return _original_open(path, flags, mode)
-    return _original_open(path, flags)
+        return _original_open(path, flags, mode, dir_fd=dir_fd)
+    return _original_open(path, flags, dir_fd=dir_fd)
 os.open = _fail_second_destination
 """
         snippet = snippet.replace(
-            'manager = canonical_existing_dir(sys.argv[1], "MANAGER_SKILL_DIR")',
+            'manager = canonical_existing_dir(sys.argv[1], label="MANAGER_SKILL_DIR")',
             injected_failure
-            + 'manager = canonical_existing_dir(sys.argv[1], "MANAGER_SKILL_DIR")',
+            + 'manager = canonical_existing_dir(sys.argv[1], label="MANAGER_SKILL_DIR")',
             1,
         )
 
         result = self._run_vendoring_snippet(snippet, manager, caller)
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("injected second-destination failure", result.stderr)
         self.assertFalse((caller / "codex_tmux_integration_adapter.py").exists())
         self.assertFalse((caller / "LICENSE.codex-tmux-session-manager").exists())
+
+    def test_vendoring_snippet_rejects_an_unsafe_ancestor(self) -> None:
+        temporary_directory, manager, caller, _, _ = self._vendoring_layout()
+        self.addCleanup(temporary_directory.cleanup)
+        unsafe = manager.parent / "unsafe"
+        unsafe.mkdir()
+        unsafe.chmod(0o777)
+        unsafe_manager = unsafe / "manager-skill"
+        manager.rename(unsafe_manager)
+
+        result = self._run_vendoring_snippet(
+            self._vendoring_snippet(), unsafe_manager, caller
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((caller / "codex_tmux_integration_adapter.py").exists())
+
+    def test_vendoring_snippet_keeps_using_validated_parent_after_path_swap(
+        self,
+    ) -> None:
+        temporary_directory, manager, caller, adapter, license_text = (
+            self._vendoring_layout()
+        )
+        self.addCleanup(temporary_directory.cleanup)
+        snippet = self._vendoring_snippet()
+        swap = """
+swapped_caller = caller_scripts.with_name("caller-scripts-original")
+attacker_directory = caller_scripts.with_name("attacker-directory")
+attacker_directory.mkdir()
+caller_scripts.rename(swapped_caller)
+caller_scripts.symlink_to(attacker_directory, target_is_directory=True)
+"""
+        snippet = snippet.replace(
+            'caller_fd = open_trusted_directory(caller_scripts, label="CALLER_SCRIPTS_DIR")',
+            'caller_fd = open_trusted_directory(caller_scripts, label="CALLER_SCRIPTS_DIR")\n'
+            + swap,
+            1,
+        )
+
+        result = self._run_vendoring_snippet(snippet, manager, caller)
+
+        original = caller.with_name("caller-scripts-original")
+        attacker = caller.with_name("attacker-directory")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (original / "codex_tmux_integration_adapter.py").read_bytes(), adapter
+        )
+        self.assertEqual(
+            (original / "LICENSE.codex-tmux-session-manager").read_bytes(), license_text
+        )
+        self.assertFalse((attacker / "codex_tmux_integration_adapter.py").exists())
+        self.assertFalse((attacker / "LICENSE.codex-tmux-session-manager").exists())
+
+    def test_vendoring_snippet_keeps_using_validated_source_after_path_swap(
+        self,
+    ) -> None:
+        temporary_directory, manager, caller, adapter, _ = self._vendoring_layout()
+        self.addCleanup(temporary_directory.cleanup)
+        snippet = self._vendoring_snippet()
+        swap = """
+    source_references = manager / "references"
+    original_references = manager / "references-original"
+    attacker_references = manager / "attacker-references"
+    attacker_references.mkdir()
+    (attacker_references / "integration_adapter.py").write_bytes(b"attacker")
+    source_references.rename(original_references)
+    source_references.symlink_to(attacker_references, target_is_directory=True)
+"""
+        snippet = snippet.replace(
+            "references_fd = open_trusted_child_directory(\n"
+            '        manager_fd, "references", manager / "references", "manager references"\n'
+            "    )",
+            "references_fd = open_trusted_child_directory(\n"
+            '        manager_fd, "references", manager / "references", "manager references"\n'
+            "    )\n" + swap,
+            1,
+        )
+
+        result = self._run_vendoring_snippet(snippet, manager, caller)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (caller / "codex_tmux_integration_adapter.py").read_bytes(), adapter
+        )
+
+    def test_vendoring_and_explicit_adjacent_import_ignore_hostile_pythonpath(
+        self,
+    ) -> None:
+        temporary_directory, manager, caller, _, _ = self._vendoring_layout()
+        self.addCleanup(temporary_directory.cleanup)
+        hostile = Path(temporary_directory.name) / "hostile"
+        hostile.mkdir()
+        (hostile / "sitecustomize.py").write_text(
+            "raise RuntimeError('hostile sitecustomize imported')\n", encoding="utf-8"
+        )
+        (hostile / "codex_tmux_integration_adapter.py").write_text(
+            "raise RuntimeError('hostile adapter imported')\n", encoding="utf-8"
+        )
+        environment = {**os.environ, "PYTHONPATH": str(hostile)}
+
+        vendored = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                self._vendoring_snippet(),
+                str(manager),
+                str(caller),
+            ],
+            check=False,
+            text=True,
+            capture_output=True,
+            env=environment,
+        )
+        self.assertEqual(vendored.returncode, 0, vendored.stderr)
+
+        caller_script = caller / "caller.py"
+        caller_script.write_text(
+            "import importlib.util\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "adapter_path = Path(__file__).resolve().with_name('codex_tmux_integration_adapter.py')\n"
+            "adapter_spec = importlib.util.spec_from_file_location('codex_tmux_integration_adapter', adapter_path)\n"
+            "if adapter_spec is None or adapter_spec.loader is None:\n"
+            "    raise RuntimeError('unable to load the adjacent integration adapter')\n"
+            "adapter_module = importlib.util.module_from_spec(adapter_spec)\n"
+            "sys.modules[adapter_spec.name] = adapter_module\n"
+            "adapter_spec.loader.exec_module(adapter_module)\n"
+            "print(adapter_module.__file__)\n",
+            encoding="utf-8",
+        )
+        imported = subprocess.run(
+            [sys.executable, "-I", str(caller_script)],
+            check=False,
+            text=True,
+            capture_output=True,
+            env=environment,
+        )
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(
+            Path(imported.stdout.strip()).resolve(),
+            (caller / "codex_tmux_integration_adapter.py").resolve(),
+        )
 
     def test_standalone_skill_bundles_the_exact_optional_adapter(self) -> None:
         self.assertEqual(

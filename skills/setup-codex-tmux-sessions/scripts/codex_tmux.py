@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -23,6 +25,7 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 VERSION = "0.2.0"
 MINIMUM_PYTHON = (3, 11)
+MACOS_FIXED_VAR_ALIAS = sys.platform == "darwin"
 MACHINE_SCHEMA_VERSION = 1
 REGISTRY_SCHEMA_VERSION = 1
 REGISTRY_DIRECTORY_PREFIX = "sessions-"
@@ -38,10 +41,11 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 SESSION_ID_RE = re.compile(r"^\$[0-9]+$")
 SERVER_IDENTITY_RE = re.compile(r"^[0-9]+$")
 TMUX_COMMAND_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@./:$=+-]+$")
-TMUX_VERSION_RE = re.compile(
-    r"^tmux (?:(?:next-([0-9]+)\.([0-9]+))|"
-    r"(?:([0-9]+)\.([0-9]+)(?:[a-z]|-rc[0-9]*)?))$"
+TMUX_NEXT_VERSION_RE = re.compile(r"^tmux[ \t]+next-([0-9]+)\.([0-9]+)$")
+TMUX_RELEASE_VERSION_RE = re.compile(
+    r"^tmux[ \t]+([0-9]+)\.([0-9]+)([a-z]|-rc[0-9]*)?$"
 )
+MINIMUM_TMUX_VERSION = (3, 1, 3)  # tmux 3.1c; earlier upstream is vulnerable.
 DEPENDENCY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 DEPENDENCY_HASH_KEYS = {
     "python_binary",
@@ -83,9 +87,100 @@ class ManagerError(RuntimeError):
     pass
 
 
+def tmux_version_key(output: str) -> Optional[Tuple[int, int, int]]:
+    """Return a monotonic tmux release key; prereleases sort before finals."""
+    next_match = TMUX_NEXT_VERSION_RE.fullmatch(output)
+    if next_match is not None:
+        return int(next_match.group(1)), int(next_match.group(2)), -1
+    release_match = TMUX_RELEASE_VERSION_RE.fullmatch(output)
+    if release_match is None:
+        return None
+    suffix = release_match.group(3) or ""
+    patch = ord(suffix) - ord("a") + 1 if len(suffix) == 1 else 0
+    if suffix.startswith("-rc"):
+        patch = -1
+    return int(release_match.group(1)), int(release_match.group(2)), patch
+
+
 def require_supported_python() -> None:
     if sys.version_info < MINIMUM_PYTHON:
         raise ManagerError("Python >= 3.11 is required")
+
+
+def descriptor_acl_error(descriptor: int) -> Optional[str]:
+    """Return a fail-closed error for an unsafe macOS extended ACL."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        get_acl = library.acl_get_fd_np
+        get_entry = library.acl_get_entry
+        get_tag = library.acl_get_tag_type
+        validate_acl = library.acl_valid
+        free_acl = library.acl_free
+    except (AttributeError, OSError):
+        return "extended ACL validation is unavailable"
+    get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+    get_acl.restype = ctypes.c_void_p
+    get_entry.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    get_entry.restype = ctypes.c_int
+    get_tag.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+    get_tag.restype = ctypes.c_int
+    validate_acl.argtypes = (ctypes.c_void_p,)
+    validate_acl.restype = ctypes.c_int
+    free_acl.argtypes = (ctypes.c_void_p,)
+    free_acl.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = get_acl(descriptor, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        return (
+            None
+            if ctypes.get_errno() == errno.ENOENT
+            else "cannot inspect extended ACL"
+        )
+    problem: Optional[str] = None
+    try:
+        ctypes.set_errno(0)
+        if validate_acl(acl) != 0:
+            problem = "extended ACL is invalid"
+        entry_id = 0  # ACL_FIRST_ENTRY
+        entry_count = 0
+        while problem is None:
+            if entry_count >= 4096:
+                problem = "extended ACL contains too many entries"
+                break
+            entry = ctypes.c_void_p()
+            ctypes.set_errno(0)
+            result = get_entry(acl, entry_id, ctypes.byref(entry))
+            if result == 0:  # macOS reports success as zero.
+                entry_count += 1
+                tag = ctypes.c_int()
+                if get_tag(entry, ctypes.byref(tag)) != 0:
+                    problem = "cannot inspect extended ACL entry"
+                elif tag.value == 1:  # ACL_EXTENDED_ALLOW
+                    problem = "extended ACL grants additional access"
+                elif tag.value != 2:  # ACL_EXTENDED_DENY
+                    problem = "extended ACL contains an unsupported entry"
+                entry_id = -1  # ACL_NEXT_ENTRY
+            elif result == -1 and entry_id == -1 and ctypes.get_errno() == errno.EINVAL:
+                break
+            else:
+                problem = "cannot enumerate extended ACL"
+    finally:
+        ctypes.set_errno(0)
+        if free_acl(acl) != 0 and problem is None:
+            problem = "cannot release extended ACL"
+    return problem
+
+
+def validate_descriptor_acl(descriptor: int, label: str) -> None:
+    problem = descriptor_acl_error(descriptor)
+    if problem is not None:
+        raise ManagerError("{}: {}".format(label, problem))
 
 
 def _normalized_parts(path: Path) -> Tuple[str, ...]:
@@ -104,6 +199,15 @@ def launch_admission_lock_path(config_dir: Path) -> Path:
         except FileExistsError:
             pass
     metadata = os.lstat(str(lock_root))
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        descriptor = os.open(
+            str(lock_root),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        )
+        try:
+            validate_descriptor_acl(descriptor, "installer operation lock root")
+        finally:
+            os.close(descriptor)
     if (
         not stat.S_ISDIR(metadata.st_mode)
         or metadata.st_uid != os.getuid()
@@ -124,6 +228,7 @@ def launch_admission(config_dir: Path) -> Iterator[None]:
     descriptor = os.open(str(lock_path), flags, 0o600)
     try:
         metadata = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, "installer operation lock")
         if (
             not stat.S_ISREG(metadata.st_mode)
             or metadata.st_uid not in (os.getuid(), 0)
@@ -237,12 +342,7 @@ def tmux_literal(value: object) -> str:
 
 
 def canonical_config_path(path: Path) -> Path:
-    """Resolve only trusted system aliases before secure fd-based access.
-
-    macOS exposes ``/var`` as a root-owned alias of ``/private/var``.  That
-    system alias is safe to canonicalize, while a user-owned symlink anywhere
-    in the supplied config path is not an acceptable registry boundary.
-    """
+    """Require a canonical config path, allowing only macOS' fixed /var alias."""
     if not path.is_absolute() or os.path.normpath(str(path)) != str(path):
         raise ManagerError("config path must be canonical and absolute")
     current = Path(path.anchor)
@@ -258,21 +358,44 @@ def canonical_config_path(path: Path) -> Path:
         except OSError as exc:
             raise ManagerError("cannot inspect config path") from exc
         if stat.S_ISLNK(metadata.st_mode):
-            parent = os.stat(current, follow_symlinks=False)
-            if (
-                index == len(path.parts[1:]) - 1
-                or metadata.st_uid != 0
-                or parent.st_uid != 0
-                or stat.S_IMODE(parent.st_mode) & 0o022
+            try:
+                parent = os.stat(current, follow_symlinks=False)
+                target = os.readlink(candidate)
+            except OSError as exc:
+                raise ManagerError("config path contains an unsafe symlink") from exc
+            if not (
+                MACOS_FIXED_VAR_ALIAS
+                and candidate == Path("/var")
+                and index != len(path.parts[1:]) - 1
+                and target == "private/var"
+                and metadata.st_uid == 0
+                and parent.st_uid == 0
+                and not stat.S_IMODE(parent.st_mode) & 0o022
             ):
                 raise ManagerError("config path contains an unsafe symlink")
+            current = Path("/private/var")
+            continue
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        if index != len(path.parts[1:]) - 1:
+            if not hasattr(os, "O_DIRECTORY"):
+                raise ManagerError("secure config validation is unavailable")
+            flags |= os.O_DIRECTORY
+        try:
+            descriptor = os.open(candidate, flags)
+        except OSError as exc:
+            raise ManagerError("cannot inspect config path") from exc
+        try:
+            validate_descriptor_acl(descriptor, "config path")
+        finally:
+            os.close(descriptor)
         current = candidate
     try:
         resolved = path.resolve(strict=True)
     except OSError as exc:
         raise ManagerError("cannot resolve config path") from exc
-    if not resolved.is_absolute():
-        raise ManagerError("config path must resolve to an absolute path")
+    if resolved != current:
+        raise ManagerError("config path contains an unsafe symlink")
+    trusted_directory_identity(resolved.parent, "config parent")
     return resolved
 
 
@@ -288,6 +411,7 @@ def read_config(path: Path) -> Tuple[Path, Tuple[int, int], Dict[str, object]]:
         raise ManagerError(f"cannot read config {terminal_safe(canonical)}") from exc
     try:
         metadata = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, "config")
         if (
             not stat.S_ISREG(metadata.st_mode)
             or metadata.st_uid != os.getuid()
@@ -373,6 +497,63 @@ def dependency_path_components(path: Path) -> Iterator[Path]:
         yield current
 
 
+def trusted_directory_identity(path: Path, label: str) -> Tuple[int, int]:
+    """Validate one canonical directory path through no-follow descriptors."""
+    if (
+        not path.is_absolute()
+        or not hasattr(os, "O_DIRECTORY")
+        or not hasattr(os, "O_NOFOLLOW")
+    ):
+        raise ManagerError("secure {} validation is unavailable".format(label))
+    try:
+        if path.resolve(strict=True) != path:
+            raise ManagerError("{} path is not canonical".format(label))
+    except OSError as exc:
+        raise ManagerError("{} is not a directory".format(label)) from exc
+    components = tuple(dependency_path_components(path))
+    current_fd: Optional[int] = None
+    try:
+        for index, component in enumerate(components):
+            flags = (
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | os.O_NOFOLLOW
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                next_fd = os.open(component, flags)
+            except OSError as exc:
+                raise ManagerError("{} path is unsafe".format(label)) from exc
+            if current_fd is not None:
+                os.close(current_fd)
+            current_fd = next_fd
+            metadata = os.fstat(current_fd)
+            validate_descriptor_acl(current_fd, label)
+            final = index == len(components) - 1
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in (
+                os.getuid(),
+                0,
+            ):
+                raise ManagerError("{} path is unsafe".format(label))
+            writable_by_others = bool(metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+            root_sticky_ancestor = (
+                not final
+                and metadata.st_uid == 0
+                and bool(metadata.st_mode & stat.S_ISVTX)
+            )
+            if writable_by_others and not root_sticky_ancestor:
+                raise ManagerError(
+                    "{} path is writable by another account".format(label)
+                )
+        if current_fd is None:
+            raise ManagerError("{} is not a directory".format(label))
+        metadata = os.fstat(current_fd)
+        return metadata.st_dev, metadata.st_ino
+    finally:
+        if current_fd is not None:
+            os.close(current_fd)
+
+
 def validate_dependency_executable(path: Path, label: str) -> None:
     """Apply the install-time executable trust policy again at runtime."""
     try:
@@ -387,6 +568,20 @@ def validate_dependency_executable(path: Path, label: str) -> None:
             raise ManagerError("{} is not executable".format(label)) from exc
         if stat.S_ISLNK(metadata.st_mode):
             raise ManagerError("{} path contains a symlink".format(label))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        if component != path:
+            if not hasattr(os, "O_DIRECTORY"):
+                raise ManagerError("secure dependency validation is unavailable")
+            flags |= os.O_DIRECTORY
+        try:
+            descriptor = os.open(component, flags)
+        except OSError as exc:
+            raise ManagerError("{} is not executable".format(label)) from exc
+        try:
+            metadata = os.fstat(descriptor)
+            validate_descriptor_acl(descriptor, label)
+        finally:
+            os.close(descriptor)
         if component != path and not stat.S_ISDIR(metadata.st_mode):
             raise ManagerError("{} path component is not a directory".format(label))
         if metadata.st_uid not in (os.getuid(), 0):
@@ -428,6 +623,7 @@ def secure_file_digest(path: Path, label: str) -> str:
         raise ManagerError("{} is unavailable".format(label)) from exc
     try:
         before = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_uid not in (os.getuid(), 0)
@@ -571,21 +767,11 @@ class SessionManager:
 
     def validated_tmux_version(self) -> str:
         tmux_version = self.tmux(["-V"]).stdout.strip()
-        match = TMUX_VERSION_RE.fullmatch(tmux_version)
-        if match is None:
+        version = tmux_version_key(tmux_version)
+        if version is None:
             raise ManagerError("tmux returned an invalid version")
-        major = match.group(1) or match.group(3)
-        minor = match.group(2) or match.group(4)
-        if major is None or minor is None:
-            raise ManagerError("tmux returned an invalid version")
-        version = (int(major), int(minor))
-        prerelease_at_floor = version == (2, 6) and (
-            match.group(1) is not None or "-rc" in tmux_version
-        )
-        if prerelease_at_floor:
-            raise ManagerError("tmux >= 2.6 final is required")
-        if version < (2, 6):
-            raise ManagerError("tmux >= 2.6 is required")
+        if version < MINIMUM_TMUX_VERSION:
+            raise ManagerError("tmux >= 3.1c is required")
         return tmux_version
 
     def preflight_codex(self) -> None:
@@ -598,15 +784,7 @@ class SessionManager:
             "codex_launcher",
             "Codex account launcher",
         )
-        try:
-            home_stat = os.lstat(self.config.codex_home)
-            home_canonical = (
-                self.config.codex_home.resolve(strict=True) == self.config.codex_home
-            )
-        except OSError as exc:
-            raise ManagerError("pinned Codex account home is not a directory") from exc
-        if not home_canonical or not stat.S_ISDIR(home_stat.st_mode):
-            raise ManagerError("pinned Codex account home is not a directory")
+        trusted_directory_identity(self.config.codex_home, "pinned Codex account home")
 
     def revalidate_config_identity(self) -> None:
         flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
@@ -619,6 +797,7 @@ class SessionManager:
             raise ManagerError("config identity changed") from exc
         try:
             metadata = os.fstat(descriptor)
+            validate_descriptor_acl(descriptor, "config")
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or metadata.st_uid != os.getuid()
@@ -680,6 +859,7 @@ class SessionManager:
         except OSError as exc:
             raise ManagerError("cannot open registry parent path") from exc
         try:
+            validate_descriptor_acl(current_fd, "registry parent path")
             for index, component in enumerate(parts[1:]):
                 try:
                     next_fd = os.open(
@@ -691,6 +871,7 @@ class SessionManager:
                     raise ManagerError("registry parent path is unsafe") from exc
                 os.close(current_fd)
                 current_fd = next_fd
+                validate_descriptor_acl(current_fd, "registry parent path")
                 self.validate_ancestor(
                     os.fstat(current_fd), final=index == len(parts[1:]) - 1
                 )
@@ -748,6 +929,7 @@ class SessionManager:
 
         try:
             registry_stat = os.fstat(registry_fd)
+            validate_descriptor_acl(registry_fd, "registry directory")
             if (
                 not stat.S_ISDIR(registry_stat.st_mode)
                 or registry_stat.st_uid != os.getuid()
@@ -789,6 +971,7 @@ class SessionManager:
             except OSError as exc:
                 raise ManagerError("registry lock is unsafe") from exc
             lock_stat = os.fstat(lock_fd)
+            validate_descriptor_acl(lock_fd, "registry lock")
             if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.getuid():
                 raise ManagerError(
                     "registry lock must be owned by the current user and mode 0600"
@@ -796,6 +979,7 @@ class SessionManager:
             if created:
                 os.fchmod(lock_fd, 0o600)
                 lock_stat = os.fstat(lock_fd)
+                validate_descriptor_acl(lock_fd, "registry lock")
                 os.fsync(lock_fd)
                 os.fsync(registry_fd)
             if (
@@ -838,6 +1022,7 @@ class SessionManager:
                     "existing registry lock is missing or unsafe"
                 ) from exc
             lock_stat = os.fstat(lock_fd)
+            validate_descriptor_acl(lock_fd, "registry lock")
             if (
                 not stat.S_ISREG(lock_stat.st_mode)
                 or lock_stat.st_uid != os.getuid()
@@ -954,6 +1139,7 @@ class SessionManager:
             raise ManagerError("registry record is unsafe") from exc
         try:
             record_stat = os.fstat(record_fd)
+            validate_descriptor_acl(record_fd, "registry record")
             if (
                 not stat.S_ISREG(record_stat.st_mode)
                 or record_stat.st_uid != os.getuid()
@@ -1013,6 +1199,7 @@ class SessionManager:
                 0o600,
                 dir_fd=registry_fd,
             )
+            validate_descriptor_acl(temporary_fd, "registry transient file")
             os.fchmod(temporary_fd, 0o600)
             offset = 0
             while offset < len(payload):
@@ -1108,6 +1295,7 @@ class SessionManager:
             raise ManagerError("registry transient file is unsafe") from exc
         try:
             metadata = os.fstat(descriptor)
+            validate_descriptor_acl(descriptor, "registry transient file")
             size_valid = (
                 metadata.st_size <= MAX_RECORD_BYTES
                 if exact_size is None
@@ -1185,6 +1373,7 @@ class SessionManager:
                     raise ManagerError("could not initialize session launch gate")
                 os.fsync(gate_fd)
                 gate_stat = os.fstat(gate_fd)
+                validate_descriptor_acl(gate_fd, "session launch gate")
                 if (
                     not stat.S_ISREG(gate_stat.st_mode)
                     or gate_stat.st_uid != os.getuid()
@@ -1239,6 +1428,7 @@ class SessionManager:
                 raise ManagerError("session launch gate is unsafe") from exc
             try:
                 metadata = os.fstat(descriptor)
+                validate_descriptor_acl(descriptor, "session launch gate")
                 if (
                     not stat.S_ISREG(metadata.st_mode)
                     or metadata.st_uid != os.getuid()
@@ -1279,6 +1469,7 @@ class SessionManager:
         """Publish success/failure and release a gate without exposing argv."""
         try:
             gate_stat = os.fstat(gate_fd)
+            validate_descriptor_acl(gate_fd, "session launch gate")
             current = os.stat(
                 gate_path.name,
                 dir_fd=gate_directory_fd,
@@ -1340,6 +1531,7 @@ class SessionManager:
                     dir_fd=gate_directory_fd,
                 )
                 metadata = os.fstat(descriptor)
+                validate_descriptor_acl(descriptor, "session launch gate")
                 if (
                     not stat.S_ISREG(metadata.st_mode)
                     or metadata.st_uid != os.getuid()
@@ -1910,6 +2102,7 @@ class SessionManager:
                 "refusing broad working directory: "
                 f"{terminal_safe(resolved)}; pass a project directory"
             )
+        trusted_directory_identity(resolved, "working directory")
         return resolved
 
     def resolve_directory(
@@ -1941,13 +2134,7 @@ class SessionManager:
 
     @staticmethod
     def directory_identity(path: Path) -> Tuple[int, int]:
-        try:
-            metadata = os.stat(path, follow_symlinks=False)
-        except OSError as exc:
-            raise ManagerError("working directory identity changed") from exc
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise ManagerError("working directory identity changed")
-        return metadata.st_dev, metadata.st_ino
+        return trusted_directory_identity(path, "working directory")
 
     def create_session(
         self,
@@ -2017,12 +2204,16 @@ class SessionManager:
             "-c",
             tmux_literal(working_directory),
             tmux_literal(sys.executable),
+            "-I",
             tmux_literal(manager_script),
             "--internal-launch-gate",
             tmux_literal(gate_path),
             str(gate_identity[0]),
             str(gate_identity[1]),
             tmux_literal(self.config.codex_launcher),
+            self.config.dependency_hashes["codex_launcher"],
+            tmux_literal(self.config.codex_binary),
+            self.config.dependency_hashes["codex_binary"],
             tmux_literal(working_directory),
             str(bound_directory_identity[0]),
             str(bound_directory_identity[1]),
@@ -2858,13 +3049,16 @@ class SessionManager:
 
 def run_internal_launch_gate(args: Sequence[str]) -> int:
     """Wait for an ownership commit, then exec the pinned account launcher."""
-    if len(args) < 7:
+    if len(args) < 10:
         return 125
     (
         gate_raw,
         gate_device_raw,
         gate_inode_raw,
         launcher_raw,
+        launcher_digest_raw,
+        codex_binary_raw,
+        codex_binary_digest_raw,
         directory_raw,
         directory_device_raw,
         directory_inode_raw,
@@ -2879,6 +3073,10 @@ def run_internal_launch_gate(args: Sequence[str]) -> int:
             directory_inode_raw,
         )
     ):
+        return 125
+    if not DEPENDENCY_HASH_RE.fullmatch(
+        launcher_digest_raw
+    ) or not DEPENDENCY_HASH_RE.fullmatch(codex_binary_digest_raw):
         return 125
     gate_path = Path(gate_raw)
     if (
@@ -2897,6 +3095,7 @@ def run_internal_launch_gate(args: Sequence[str]) -> int:
     gate_fd: Optional[int] = None
     try:
         parent_stat = os.fstat(parent_fd)
+        validate_descriptor_acl(parent_fd, "session launch gate parent")
         if (
             not stat.S_ISDIR(parent_stat.st_mode)
             or parent_stat.st_uid != os.getuid()
@@ -2912,6 +3111,7 @@ def run_internal_launch_gate(args: Sequence[str]) -> int:
         except OSError:
             return 125
         gate_stat = os.fstat(gate_fd)
+        validate_descriptor_acl(gate_fd, "session launch gate")
         expected_identity = (int(gate_device_raw), int(gate_inode_raw))
         if (
             not stat.S_ISREG(gate_stat.st_mode)
@@ -2947,17 +3147,22 @@ def run_internal_launch_gate(args: Sequence[str]) -> int:
                 pass
             return 125
         launcher = Path(launcher_raw)
+        codex_binary = Path(codex_binary_raw)
         working_directory = Path(directory_raw)
         try:
-            launcher_canonical = launcher.resolve(strict=True)
-            launcher_stat = os.lstat(launcher)
-        except OSError:
+            validate_dependency_executable(launcher, "Codex account launcher")
+            launcher_digest = secure_file_digest(launcher, "Codex account launcher")
+            validate_dependency_executable(codex_binary, "pinned Codex binary")
+            codex_binary_digest = secure_file_digest(
+                codex_binary, "pinned Codex binary"
+            )
+        except (OSError, ManagerError):
             return 125
         if (
             not launcher.is_absolute()
-            or launcher_canonical != launcher
-            or not stat.S_ISREG(launcher_stat.st_mode)
-            or not os.access(launcher, os.X_OK)
+            or launcher_digest != launcher_digest_raw
+            or not codex_binary.is_absolute()
+            or codex_binary_digest != codex_binary_digest_raw
             or not working_directory.is_absolute()
             or os.path.normpath(str(working_directory)) != str(working_directory)
             or any(part in {".", ".."} for part in working_directory.parts)
@@ -2973,6 +3178,7 @@ def run_internal_launch_gate(args: Sequence[str]) -> int:
             return 125
         try:
             directory_stat = os.fstat(directory_fd)
+            validate_descriptor_acl(directory_fd, "working directory")
             expected_directory_identity = (
                 int(directory_device_raw),
                 int(directory_inode_raw),

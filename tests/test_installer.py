@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,7 +47,7 @@ class InstallerTestMixin:
         self.config_dir = self.root / "config"
         self.rc_path = self.root / "shellrc"
         self.fake_codex = self.root / "official-codex"
-        self._write_executable(self.fake_codex, "#!/bin/sh\nexit 0\n")
+        self._copy_native_executable(self.fake_codex)
         self.real_tmux = shutil.which("tmux")
         if self.real_tmux is None:
             self.tmux = self.root / "fake-tmux"
@@ -73,6 +74,43 @@ class InstallerTestMixin:
     def _write_executable(path: Path, content: str) -> None:
         path.write_text(content, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    @staticmethod
+    def _copy_native_executable(path: Path) -> None:
+        """Provide a disposable native executable without modifying Python."""
+        shutil.copyfile(Path(sys.executable), path)
+        path.chmod(0o700)
+
+    @staticmethod
+    def _host_codex_package() -> tuple[str, str]:
+        machine = os.uname().machine.lower()
+        if sys.platform == "darwin":
+            return (
+                ("darwin-arm64", "aarch64-apple-darwin")
+                if machine in {"arm64", "aarch64"}
+                else ("darwin-x64", "x86_64-apple-darwin")
+            )
+        return (
+            ("linux-arm64", "aarch64-unknown-linux-musl")
+            if machine in {"arm64", "aarch64"}
+            else ("linux-x64", "x86_64-unknown-linux-musl")
+        )
+
+    def _official_npm_wrapper(self, *, sibling: bool = True) -> tuple[Path, Path, Path]:
+        root = self.root / "node_modules" / "@openai" / "codex"
+        wrapper = root / "bin" / "codex.js"
+        wrapper.parent.mkdir(parents=True)
+        self._write_executable(wrapper, "#!/bin/sh\nexit 0\n")
+        (root / "package.json").write_text(
+            json.dumps({"name": "@openai/codex", "bin": {"codex": "bin/codex.js"}}),
+            encoding="utf-8",
+        )
+        suffix, triple = self._host_codex_package()
+        runtime_root = root.parent / "codex-{}".format(suffix) if sibling else root
+        native = runtime_root / "vendor" / triple / "bin" / "codex"
+        native.parent.mkdir(parents=True)
+        self._copy_native_executable(native)
+        return wrapper, root, native
 
     def installer_arguments(self, *extra: str) -> list[str]:
         return [
@@ -299,6 +337,587 @@ class InstallerTestMixin:
         )
         self.assertTrue((self.bin_dir / "codex-tmux").is_file())
 
+    def _test_direct_native_codex_is_pinned_and_launcher_clears_wrapper_markers(
+        self,
+    ) -> None:
+        self.install()
+        config = self.config()
+        launcher = (self.config_dir / "codex_launcher.sh").read_text(encoding="utf-8")
+
+        self.assertEqual(config["codex_binary"], str(self.fake_codex.resolve()))
+        self.assertEqual(
+            config["dependency_hashes"]["codex_binary"],
+            hashlib.sha256(self.fake_codex.read_bytes()).hexdigest(),
+        )
+        self.assertIn("unset CODEX_MANAGED_PACKAGE_ROOT", launcher)
+        self.assertIn(
+            "unset CODEX_MANAGED_BY_NPM CODEX_MANAGED_BY_PNPM CODEX_MANAGED_BY_BUN",
+            launcher,
+        )
+        self.assertNotIn("CODEX_MANAGED_BY_NPM=1", launcher)
+        self.assertIn("exec '{}' \"$@\"".format(self.fake_codex.resolve()), launcher)
+        result = subprocess.run(
+            [
+                str(self.config_dir / "codex_launcher.sh"),
+                "-c",
+                "import json, os; print(json.dumps([os.getenv('CODEX_MANAGED_BY_NPM'), "
+                "os.getenv('CODEX_MANAGED_BY_PNPM'), "
+                "os.getenv('CODEX_MANAGED_BY_BUN'), "
+                "os.getenv('CODEX_MANAGED_PACKAGE_ROOT')]))",
+            ],
+            env=dict(
+                self.environment,
+                CODEX_MANAGED_BY_NPM="inherited-npm",
+                CODEX_MANAGED_BY_PNPM="inherited-pnpm",
+                CODEX_MANAGED_BY_BUN="inherited-bun",
+                CODEX_MANAGED_PACKAGE_ROOT="inherited-root",
+            ),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [None, None, None, None])
+
+    def _test_native_descriptor_validation_rejects_malformed_or_wrong_binaries(
+        self,
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("native_validation", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+
+        self.assertTrue(installer.is_native_executable(self.fake_codex, "native"))
+        self.assertEqual(
+            installer.secure_dependency_digest(
+                self.fake_codex.resolve(), "native", require_native=True
+            ),
+            hashlib.sha256(self.fake_codex.read_bytes()).hexdigest(),
+        )
+
+        def native_file(name: str, content: bytes) -> Path:
+            path = self.root / name
+            path.write_bytes(content)
+            path.chmod(0o700)
+            return path
+
+        host_elf_machine = (
+            183 if os.uname().machine.lower() in {"arm64", "aarch64"} else 62
+        )
+        wrong_elf_machine = 62 if host_elf_machine == 183 else 183
+
+        def elf64(machine: int) -> bytes:
+            content = bytearray(64 + 56)
+            content[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into(
+                "<HHIQQQIHHHHHH",
+                content,
+                16,
+                3,
+                machine,
+                1,
+                0,
+                64,
+                0,
+                0,
+                64,
+                56,
+                1,
+                0,
+                0,
+                0,
+            )
+            return bytes(content)
+
+        wrong_macho_cpu = (
+            0x01000007
+            if os.uname().machine.lower() in {"arm64", "aarch64"}
+            else 0x0100000C
+        )
+        wrong_macho = bytearray(40)
+        wrong_macho[:4] = b"\xcf\xfa\xed\xfe"
+        struct.pack_into("<IIIIIII", wrong_macho, 4, wrong_macho_cpu, 0, 2, 1, 8, 0, 0)
+        struct.pack_into("<II", wrong_macho, 32, 0, 8)
+        wrong_architecture = (
+            bytes(wrong_macho) if sys.platform == "darwin" else elf64(wrong_elf_machine)
+        )
+        wrong_platform = (
+            elf64(host_elf_machine) if sys.platform == "darwin" else bytes(wrong_macho)
+        )
+        candidates = {
+            "truncated": b"\x7fELF",
+            "malformed": b"\x7fELF\x02\x01\x01" + b"\0" * 57,
+            "wrong-architecture": wrong_architecture,
+            "wrong-platform": wrong_platform,
+        }
+        for name, content in candidates.items():
+            with self.subTest(candidate=name):
+                path = native_file(name, content)
+                with self.assertRaises(RuntimeError):
+                    installer.is_native_executable(path, name)
+                with self.assertRaises(RuntimeError):
+                    installer.secure_dependency_digest(
+                        path.resolve(), name, require_native=True
+                    )
+
+    def _test_elf_program_headers_require_file_backed_executable_entry(self) -> None:
+        spec = importlib.util.spec_from_file_location("elf_validation", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        machine = 183 if os.uname().machine.lower() in {"arm64", "aarch64"} else 62
+
+        def elf64(entry: int, program_header: tuple[int, ...]) -> bytes:
+            content = bytearray(64 + 56)
+            content[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into(
+                "<HHIQQQIHHHHHH",
+                content,
+                16,
+                3,
+                machine,
+                1,
+                entry,
+                64,
+                0,
+                0,
+                64,
+                56,
+                1,
+                0,
+                0,
+                0,
+            )
+            struct.pack_into("<IIQQQQQQ", content, 64, *program_header)
+            return bytes(content)
+
+        virtual_address = 0x400000
+        file_size = 120
+        invalid = {
+            "zero-no-load": elf64(0, (0, 0, 0, 0, 0, 0, 0, 0)),
+            "no-load": elf64(
+                virtual_address + 64,
+                (0, 5, 0, virtual_address, 0, file_size, file_size, 0x1000),
+            ),
+            "out-of-bounds": elf64(
+                virtual_address + 64,
+                (1, 5, 4096, virtual_address, 0, 8, 8, 1),
+            ),
+            "non-executable": elf64(
+                virtual_address + 64,
+                (1, 4, 0, virtual_address, 0, file_size, file_size, 0x1000),
+            ),
+            "entry-outside": elf64(
+                virtual_address + file_size,
+                (1, 5, 0, virtual_address, 0, file_size, file_size, 0x1000),
+            ),
+        }
+        with mock.patch.object(installer, "NATIVE_HOST_PLATFORM", "linux"):
+            for name, content in invalid.items():
+                with self.subTest(candidate=name):
+                    path = self.root / "{}.elf".format(name)
+                    path.write_bytes(content)
+                    path.chmod(0o700)
+                    with self.assertRaises(RuntimeError):
+                        installer.is_native_executable(path, name)
+                    with self.assertRaises(RuntimeError):
+                        installer.secure_dependency_digest(
+                            path.resolve(), name, require_native=True
+                        )
+
+            def elf_with_interpreters(interpreters: tuple[bytes, ...]) -> bytes:
+                program_count = 1 + len(interpreters)
+                payload_offset = 64 + program_count * 56
+                total_size = payload_offset + sum(map(len, interpreters))
+                content = bytearray(total_size)
+                content[:7] = b"\x7fELF\x02\x01\x01"
+                struct.pack_into(
+                    "<HHIQQQIHHHHHH",
+                    content,
+                    16,
+                    3,
+                    machine,
+                    1,
+                    virtual_address + 64,
+                    64,
+                    0,
+                    0,
+                    64,
+                    56,
+                    program_count,
+                    0,
+                    0,
+                    0,
+                )
+                struct.pack_into(
+                    "<IIQQQQQQ",
+                    content,
+                    64,
+                    1,
+                    5,
+                    0,
+                    virtual_address,
+                    0,
+                    total_size,
+                    total_size,
+                    0x1000,
+                )
+                cursor = payload_offset
+                for index, interpreter in enumerate(interpreters, start=1):
+                    struct.pack_into(
+                        "<IIQQQQQQ",
+                        content,
+                        64 + index * 56,
+                        3,
+                        4,
+                        cursor,
+                        0,
+                        0,
+                        len(interpreter),
+                        len(interpreter),
+                        1,
+                    )
+                    content[cursor : cursor + len(interpreter)] = interpreter
+                    cursor += len(interpreter)
+                return bytes(content)
+
+            invalid_interpreters = {
+                "unterminated-interpreter": (b"x",),
+                "relative-interpreter": (b"lib/ld.so\0",),
+                "embedded-nul-interpreter": (b"/lib\0/ld.so\0",),
+                "duplicate-interpreter": (b"/lib/ld.so\0", b"/lib/ld2.so\0"),
+            }
+            for name, interpreters in invalid_interpreters.items():
+                with self.subTest(candidate=name):
+                    path = self.root / "{}.elf".format(name)
+                    path.write_bytes(elf_with_interpreters(interpreters))
+                    path.chmod(0o700)
+                    with self.assertRaises(RuntimeError):
+                        installer.is_native_executable(path, name)
+
+            absent_interpreter = self.root / "absent-interpreter.elf"
+            absent_interpreter.write_bytes(
+                elf_with_interpreters((b"/does/not/exist/ld.so\0",))
+            )
+            absent_interpreter.chmod(0o700)
+            self.assertTrue(
+                installer.is_native_executable(absent_interpreter, "absent interpreter")
+            )
+
+    def _test_macho_load_commands_and_sparse_fat_slice_are_validated(self) -> None:
+        spec = importlib.util.spec_from_file_location("macho_validation", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        cpu_type = (
+            0x0100000C
+            if os.uname().machine.lower() in {"arm64", "aarch64"}
+            else 0x01000007
+        )
+
+        def macho64(
+            slice_size: int,
+            *,
+            initial_protection: int = 5,
+            entry_offset: int = 128,
+            include_main: bool = True,
+            platform: int = 1,
+            legacy_macos: bool = False,
+            cpu_subtype: int = 0,
+            extra_commands: tuple[bytes, ...] = (),
+        ) -> bytes:
+            segment = struct.pack(
+                "<II16sQQQQiiII",
+                0x19,
+                72,
+                b"__TEXT".ljust(16, b"\0"),
+                0x100000000,
+                slice_size,
+                0,
+                slice_size,
+                7,
+                initial_protection,
+                0,
+                0,
+            )
+            main = struct.pack("<IIQQ", 0x80000028, 24, entry_offset, 0)
+            platform_command = (
+                struct.pack("<IIII", 0x24, 16, 0, 0)
+                if legacy_macos
+                else struct.pack("<IIIIII", 0x32, 24, platform, 0, 0, 0)
+            )
+            commands = (
+                segment
+                + (main if include_main else b"")
+                + platform_command
+                + b"".join(extra_commands)
+            )
+            header = b"\xcf\xfa\xed\xfe" + struct.pack(
+                "<IIIIIII",
+                cpu_type,
+                cpu_subtype,
+                2,
+                (3 if include_main else 2) + len(extra_commands),
+                len(commands),
+                0,
+                0,
+            )
+            content = header + commands
+            return content.ljust(slice_size, b"\0") if slice_size <= 4096 else content
+
+        malformed_command = (
+            b"\xcf\xfa\xed\xfe"
+            + struct.pack("<IIIIIII", cpu_type, 0, 2, 1, 10, 0, 0)
+            + struct.pack("<II", 0, 10)
+            + b"\0\0"
+        )
+        invalid = {
+            "unaligned-command": malformed_command,
+            "no-executable-segment": macho64(4096, initial_protection=1),
+            "entry-outside": macho64(4096, entry_offset=4096),
+            "no-main": macho64(4096, include_main=False),
+            "ios-platform": macho64(4096, platform=2),
+            "short-load-dylib": macho64(
+                4096, extra_commands=(struct.pack("<II", 0x0C, 8),)
+            ),
+            "oob-code-signature": macho64(
+                4096,
+                extra_commands=(struct.pack("<IIII", 0x1D, 16, 8192, 16),),
+            ),
+            "unknown-required-command": macho64(
+                4096,
+                extra_commands=(struct.pack("<II", 0x80001234, 8),),
+            ),
+        }
+        with mock.patch.object(installer, "NATIVE_HOST_PLATFORM", "darwin"):
+            for name, content in invalid.items():
+                with self.subTest(candidate=name):
+                    path = self.root / "{}.macho".format(name)
+                    path.write_bytes(content)
+                    path.chmod(0o700)
+                    with self.assertRaises(RuntimeError):
+                        installer.is_native_executable(path, name)
+                    with self.assertRaises(RuntimeError):
+                        installer.secure_dependency_digest(
+                            path.resolve(), name, require_native=True
+                        )
+
+            sparse = self.root / "sparse-fat.macho"
+            slice_offset = 4096
+            slice_size = installer.MAX_NATIVE_TABLE_SIZE + 8192
+            fat_header = b"\xca\xfe\xba\xbf" + struct.pack(">I", 1)
+            fat_entry = struct.pack(
+                ">IIQQII", cpu_type, 0, slice_offset, slice_size, 12, 0
+            )
+            with sparse.open("wb") as handle:
+                handle.write(fat_header + fat_entry)
+                handle.seek(slice_offset)
+                handle.write(macho64(slice_size))
+                handle.truncate(slice_offset + slice_size)
+            sparse.chmod(0o700)
+            self.assertTrue(installer.is_native_executable(sparse, "sparse fat"))
+
+            legacy = self.root / "legacy-macos.macho"
+            legacy.write_bytes(macho64(4096, legacy_macos=True))
+            legacy.chmod(0o700)
+            self.assertTrue(installer.is_native_executable(legacy, "legacy macOS"))
+
+            def write_two_host_slices(
+                path: Path,
+                *,
+                malformed_second: bool = False,
+                mismatched_second_subtype: bool = False,
+            ) -> None:
+                first_offset = 4096
+                second_offset = 8192
+                slice_size = 4096
+                header = b"\xca\xfe\xba\xbf" + struct.pack(">I", 2)
+                entries = b"".join(
+                    (
+                        struct.pack(
+                            ">IIQQII",
+                            cpu_type,
+                            subtype,
+                            slice_offset,
+                            slice_size,
+                            12,
+                            0,
+                        )
+                        for subtype, slice_offset in (
+                            (0, first_offset),
+                            (0x80000002, second_offset),
+                        )
+                    )
+                )
+                with path.open("wb") as handle:
+                    handle.write(header + entries)
+                    handle.seek(first_offset)
+                    handle.write(macho64(slice_size, cpu_subtype=0))
+                    handle.seek(second_offset)
+                    handle.write(
+                        b"malformed".ljust(slice_size, b"\0")
+                        if malformed_second
+                        else macho64(
+                            slice_size,
+                            cpu_subtype=0 if mismatched_second_subtype else 2,
+                        )
+                    )
+                    handle.truncate(second_offset + slice_size)
+                path.chmod(0o700)
+
+            subtype_fat = self.root / "host-subtypes-fat.macho"
+            write_two_host_slices(subtype_fat)
+            self.assertTrue(
+                installer.is_native_executable(subtype_fat, "host subtype slices")
+            )
+
+            malformed_sibling = self.root / "malformed-host-sibling-fat.macho"
+            write_two_host_slices(malformed_sibling, malformed_second=True)
+            with self.assertRaises(RuntimeError):
+                installer.is_native_executable(
+                    malformed_sibling, "malformed host sibling"
+                )
+
+            subtype_mismatch = self.root / "subtype-mismatch-fat.macho"
+            write_two_host_slices(subtype_mismatch, mismatched_second_subtype=True)
+            with self.assertRaises(RuntimeError):
+                installer.is_native_executable(
+                    subtype_mismatch, "mismatched host subtype"
+                )
+
+    def _test_official_npm_wrapper_resolves_and_pins_native_runtime(self) -> None:
+        wrapper, package_root, native = self._official_npm_wrapper()
+        _suffix, triple = self._host_codex_package()
+        bundled = package_root / "vendor" / triple / "bin" / "codex"
+        bundled.parent.mkdir(parents=True)
+        self._copy_native_executable(bundled)
+        self.fake_codex = wrapper
+
+        self.install("--alias-codex")
+
+        config = self.config()
+        launcher = (self.config_dir / "codex_launcher.sh").read_text(encoding="utf-8")
+        self.assertEqual(config["codex_binary"], str(native.resolve()))
+        self.assertEqual(
+            config["dependency_hashes"]["codex_binary"],
+            hashlib.sha256(native.read_bytes()).hexdigest(),
+        )
+        self.assertIn(
+            "export CODEX_MANAGED_PACKAGE_ROOT='{}'".format(package_root.resolve()),
+            launcher,
+        )
+        self.assertEqual(launcher.count("export CODEX_MANAGED_BY_NPM=1"), 1)
+        self.assertIn("exec '{}' \"$@\"".format(native.resolve()), launcher)
+        self.assertNotIn(str(wrapper), launcher)
+        self.assertEqual(
+            (self.bin_dir / "codex-cli").read_text(encoding="utf-8"), launcher
+        )
+
+    def _test_official_npm_bundled_runtime_resolves_without_node_execution(
+        self,
+    ) -> None:
+        wrapper, package_root, native = self._official_npm_wrapper(sibling=False)
+        spec = importlib.util.spec_from_file_location(
+            "native_runtime_installer", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+
+        resolved, resolved_root, _identity = installer.resolve_codex_native_runtime(
+            str(wrapper)
+        )
+
+        self.assertEqual(resolved, str(native.resolve()))
+        self.assertEqual(resolved_root, package_root.resolve())
+
+    def _test_npm_package_root_selects_one_canonical_manager_marker(self) -> None:
+        spec = importlib.util.spec_from_file_location("marker_installer", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+
+        self.assertEqual(
+            installer.codex_package_manager_marker(
+                Path("/packages/node_modules/@openai/codex")
+            ),
+            "CODEX_MANAGED_BY_NPM",
+        )
+        self.assertEqual(
+            installer.codex_package_manager_marker(
+                Path("/packages/.pnpm/codex/node_modules/@openai/codex")
+            ),
+            "CODEX_MANAGED_BY_PNPM",
+        )
+        self.assertEqual(
+            installer.codex_package_manager_marker(
+                Path("/packages/.bun/install/global/node_modules/@openai/codex")
+            ),
+            "CODEX_MANAGED_BY_BUN",
+        )
+
+    def _test_unrecognized_or_ambiguous_codex_runtime_refuses_before_writes(
+        self,
+    ) -> None:
+        cases: list[tuple[str, Path]] = []
+        arbitrary = self.root / "arbitrary-wrapper"
+        self._write_executable(arbitrary, "#!/bin/sh\nexit 0\n")
+        cases.append(("arbitrary", arbitrary))
+
+        malformed_root = self.root / "malformed" / "@openai" / "codex"
+        malformed_wrapper = malformed_root / "bin" / "codex.js"
+        malformed_wrapper.parent.mkdir(parents=True)
+        self._write_executable(malformed_wrapper, "#!/bin/sh\nexit 0\n")
+        (malformed_root / "package.json").write_text(
+            json.dumps({"name": "@openai/codex", "bin": {"codex": "wrong.js"}}),
+            encoding="utf-8",
+        )
+        cases.append(("malformed", malformed_wrapper))
+
+        missing_root = self.root / "missing" / "@openai" / "codex"
+        missing_wrapper = missing_root / "bin" / "codex.js"
+        missing_wrapper.parent.mkdir(parents=True)
+        self._write_executable(missing_wrapper, "#!/bin/sh\nexit 0\n")
+        (missing_root / "package.json").write_text(
+            json.dumps({"name": "@openai/codex", "bin": {"codex": "bin/codex.js"}}),
+            encoding="utf-8",
+        )
+        cases.append(("missing", missing_wrapper))
+
+        wrapper, root, _native = self._official_npm_wrapper()
+        suffix, triple = self._host_codex_package()
+        second_optional = (
+            root
+            / "node_modules"
+            / "@openai"
+            / "codex-{}".format(suffix)
+            / "vendor"
+            / triple
+            / "bin"
+            / "codex"
+        )
+        second_optional.parent.mkdir(parents=True)
+        self._copy_native_executable(second_optional)
+        cases.append(("ambiguous", wrapper))
+
+        non_native = self.root / "non-native"
+        self._write_executable(non_native, "#!/bin/sh\nexit 0\n")
+        cases.append(("non-native", non_native))
+
+        for label, codex in cases:
+            with self.subTest(case=label):
+                self.fake_codex = codex
+                result = self.run_install("--dry-run")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(self.config_dir.exists())
+                self.assertFalse(self.bin_dir.exists())
+
     def _test_custom_config_path_permissions_and_pinned_launcher(self) -> None:
         custom_config = self.root / "a path" / "custom-config"
         pinned_home = self.root / "pinned codex home"
@@ -346,7 +965,102 @@ class InstallerTestMixin:
         self.assertNotIn("exec python3 ", shim)
         self.assertEqual(config["codex_home"], str(pinned_home))
         self.assertEqual(config["python_binary"], str(Path(sys.executable).resolve()))
-        self.assertIn("exec '{}' ".format(config["python_binary"]), shim)
+        self.assertIn("exec '{}' -I ".format(config["python_binary"]), shim)
+
+    def _test_installed_shim_ignores_pythonpath_sitecustomize(self) -> None:
+        self.install()
+        customization_dir = self.root / "python-customization"
+        customization_dir.mkdir()
+        sentinel = self.root / "sitecustomize-loaded"
+        (customization_dir / "sitecustomize.py").write_text(
+            "from pathlib import Path\n"
+            "Path({!r}).write_text('loaded', encoding='utf-8')\n".format(str(sentinel)),
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [str(self.bin_dir / "codex-tmux"), "--version"],
+            env=dict(self.environment, PYTHONPATH=str(customization_dir)),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse(sentinel.exists())
+
+    def _test_legacy_v1_shim_recognition_remains_byte_exact(self) -> None:
+        spec = importlib.util.spec_from_file_location("legacy_installer", INSTALL)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+
+        legacy_root = (self.root / "legacy").resolve()
+        config_dir = legacy_root / "config"
+        bin_dir = legacy_root / "bin"
+        codex_home = legacy_root / "codex-home"
+        config_dir.mkdir(parents=True)
+        bin_dir.mkdir()
+        codex_home.mkdir()
+        config_path = config_dir / "config.json"
+        data_path = config_dir / "codex_tmux.py"
+        internal_launcher = config_dir / "codex_launcher.sh"
+        shim_path = bin_dir / "codex-tmux"
+        launcher_path = bin_dir / "codex-cli"
+        rc_path = legacy_root / "shellrc"
+        manager_id = "legacy-id"
+        config = {
+            "schema_version": 1,
+            "managed_by": installer.TOOL,
+            "manager_id": manager_id,
+            "tmux_binary": str(self.tmux),
+            "codex_launcher": str(internal_launcher),
+            "session_prefix": "codex",
+            "alias_codex": False,
+        }
+        data_path.write_text("legacy manager\n", encoding="utf-8")
+        internal_launcher.write_text(
+            '#!/usr/bin/env sh\n{}\nexec {} "$@"\n'.format(
+                installer.LAUNCHER_MARKER, installer.shell_quote(str(self.fake_codex))
+            ),
+            encoding="utf-8",
+        )
+        legacy_shim = (
+            '#!/usr/bin/env sh\n{}\nexec python3 {} --config {} "$@"\n'.format(
+                installer.SHIM_MARKER,
+                installer.shell_quote(str(data_path)),
+                installer.shell_quote(str(config_path)),
+            )
+        )
+        shim_path.write_text(legacy_shim, encoding="utf-8")
+
+        arguments = (
+            config,
+            SCRIPTS.parent,
+            config_path,
+            data_path,
+            internal_launcher,
+            shim_path,
+            launcher_path,
+            rc_path,
+            bin_dir,
+            codex_home,
+            str(self.fake_codex),
+            False,
+        )
+        with mock.patch.object(
+            installer,
+            "file_digest",
+            return_value=installer.LEGACY_MANAGER_PAYLOAD_SHA256,
+        ):
+            self.assertTrue(installer.validate_legacy_install(*arguments))
+            shim_path.write_text(
+                legacy_shim.replace("exec python3 ", "exec python3 -I "),
+                encoding="utf-8",
+            )
+            self.assertFalse(installer.validate_legacy_install(*arguments))
 
     def _test_reinstall_preserves_manager_identity_and_settings(self) -> None:
         default_directory = self.root / "project"
@@ -527,11 +1241,18 @@ class InstallerTestMixin:
         rejected = self.run_install("--tmux-bin", str(old_tmux))
 
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("tmux >= 2.6 is required", rejected.stderr)
+        self.assertIn("tmux >= 3.1c is required", rejected.stderr)
         self.assertFalse(self.config_dir.exists())
 
         for index, output in enumerate(
-            ("tmux 2.6-rc", "tmux 2.6-rc1", "tmux next-2.6")
+            (
+                "tmux 3.1",
+                "tmux 3.1a",
+                "tmux 3.1b",
+                "tmux 3.1-rc",
+                "tmux 3.1-rc1",
+                "tmux next-3.1",
+            )
         ):
             with self.subTest(minimum_prerelease=output):
                 prerelease = self.root / "tmux-minimum-prerelease-{}".format(index)
@@ -540,10 +1261,12 @@ class InstallerTestMixin:
                 )
                 rejected = self.run_install("--tmux-bin", str(prerelease))
                 self.assertNotEqual(rejected.returncode, 0)
-                self.assertIn("tmux >= 2.6 final is required", rejected.stderr)
+                self.assertIn("tmux >= 3.1c is required", rejected.stderr)
                 self.assertFalse(self.config_dir.exists())
 
         for name, output in (
+            ("tmux-3.1c", "tmux 3.1c"),
+            ("tmux-3.1d", "tmux 3.1d"),
             ("tmux-3.4a", "tmux 3.4a"),
             ("tmux-3.6-rc", "tmux 3.6-rc"),
             ("tmux-3.6-rc2", "tmux 3.6-rc2"),
@@ -644,18 +1367,19 @@ class InstallerTestMixin:
         spec.loader.exec_module(installer)
         component_codex.chmod(0o700)
         unsafe_component.chmod(0o700)
-        original_lstat = installer.os.lstat
-        canonical_component_codex = component_codex.resolve()
+        original_fstat = installer.os.fstat
 
-        def foreign_owner(path: object) -> os.stat_result:
-            metadata = original_lstat(path)
-            if Path(str(path)) == canonical_component_codex:
+        def foreign_descriptor_owner(descriptor: int) -> os.stat_result:
+            metadata = original_fstat(descriptor)
+            if stat.S_ISREG(metadata.st_mode):
                 values = list(metadata)
                 values[4] = os.getuid() + 1000
                 return os.stat_result(values)
             return metadata
 
-        with mock.patch.object(installer.os, "lstat", side_effect=foreign_owner):
+        with mock.patch.object(
+            installer.os, "fstat", side_effect=foreign_descriptor_owner
+        ):
             with self.assertRaisesRegex(RuntimeError, "owned by another account"):
                 installer.validated_executable_path(component_codex, "codex executable")
 
@@ -947,7 +1671,7 @@ class InstallerTestMixin:
         (self.config_dir / "config.json").symlink_to(target)
         result = self.run_install()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("refusing symlink in config path", result.stderr)
+        self.assertIn("refusing unsafe config path", result.stderr)
         self.assertTrue((self.config_dir / "config.json").is_symlink())
 
     def _test_refuses_shell_rc_symlink_and_codex_cli_self_loop(self) -> None:
@@ -956,7 +1680,7 @@ class InstallerTestMixin:
         self.rc_path.symlink_to(rc_target)
         result = self.run_install("--alias-codex")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("refusing symlink in shell startup file path", result.stderr)
+        self.assertIn("refusing unsafe shell startup file path", result.stderr)
         self.assertTrue(self.rc_path.is_symlink())
         self.assertEqual(rc_target.read_text(encoding="utf-8"), "export KEEP=1\n")
 
@@ -1567,7 +2291,7 @@ class InstallerTestMixin:
         result = self.run_install("--bin-dir", str(linked_parent / "bin"))
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("refusing symlink", result.stderr)
+        self.assertIn("refusing unsafe bin directory path", result.stderr)
         self.assertFalse((outside / "bin").exists())
 
         self.install()
@@ -1578,7 +2302,7 @@ class InstallerTestMixin:
         result = self.run_uninstall()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("refusing symlink", result.stderr)
+        self.assertIn("refusing unsafe bin directory path", result.stderr)
         self.assertTrue((moved_bin / "codex-tmux").is_file())
 
     def _test_refuses_replaceable_destination_directory(self) -> None:
@@ -2143,7 +2867,7 @@ class InstallerTestMixin:
         original_open = installer.os.open
 
         def lose_create(path: str, flags: int, mode: int = 0o777) -> int:
-            if Path(path) == target:
+            if Path(path) == target and flags & os.O_CREAT and flags & os.O_EXCL:
                 fd = original_open(
                     path,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
@@ -3018,8 +3742,28 @@ class InstallerTests(InstallerTestMixin, unittest.TestCase):
     test_default_install_leaves_official_codex_and_rc_unchanged = (
         InstallerTestMixin._test_default_install_leaves_official_codex_and_rc_unchanged
     )
+    test_direct_native_codex_is_pinned_and_launcher_clears_wrapper_markers = InstallerTestMixin._test_direct_native_codex_is_pinned_and_launcher_clears_wrapper_markers
+    test_native_descriptor_validation_rejects_malformed_or_wrong_binaries = InstallerTestMixin._test_native_descriptor_validation_rejects_malformed_or_wrong_binaries
+    test_elf_program_headers_require_file_backed_executable_entry = InstallerTestMixin._test_elf_program_headers_require_file_backed_executable_entry
+    test_macho_load_commands_and_sparse_fat_slice_are_validated = (
+        InstallerTestMixin._test_macho_load_commands_and_sparse_fat_slice_are_validated
+    )
+    test_official_npm_wrapper_resolves_and_pins_native_runtime = (
+        InstallerTestMixin._test_official_npm_wrapper_resolves_and_pins_native_runtime
+    )
+    test_official_npm_bundled_runtime_resolves_without_node_execution = InstallerTestMixin._test_official_npm_bundled_runtime_resolves_without_node_execution
+    test_npm_package_root_selects_one_canonical_manager_marker = (
+        InstallerTestMixin._test_npm_package_root_selects_one_canonical_manager_marker
+    )
+    test_unrecognized_or_ambiguous_codex_runtime_refuses_before_writes = InstallerTestMixin._test_unrecognized_or_ambiguous_codex_runtime_refuses_before_writes
     test_custom_config_path_permissions_and_pinned_launcher = (
         InstallerTestMixin._test_custom_config_path_permissions_and_pinned_launcher
+    )
+    test_installed_shim_ignores_pythonpath_sitecustomize = (
+        InstallerTestMixin._test_installed_shim_ignores_pythonpath_sitecustomize
+    )
+    test_legacy_v1_shim_recognition_remains_byte_exact = (
+        InstallerTestMixin._test_legacy_v1_shim_recognition_remains_byte_exact
     )
     test_reinstall_preserves_manager_identity_and_settings = (
         InstallerTestMixin._test_reinstall_preserves_manager_identity_and_settings
@@ -3196,9 +3940,20 @@ class InstallerStopSessionsTests(InstallerTestMixin, unittest.TestCase):
         project.mkdir()
         self.project = project.resolve()
         self.codex_home.mkdir(mode=0o700)
-        self._write_executable(
-            self.fake_codex, "#!/bin/sh\nwhile :; do sleep 60; done\n"
-        )
+        yes_binary = shutil.which("yes")
+        if yes_binary is None:
+            self.skipTest(
+                "a native yes executable is required for the session-stop test"
+            )
+        shutil.copyfile(Path(yes_binary), self.fake_codex)
+        self.fake_codex.chmod(0o700)
+        spec = importlib.util.spec_from_file_location("yes_validation", INSTALL)
+        if spec is None or spec.loader is None:
+            self.skipTest("cannot load native validator")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        if not installer.is_native_executable(self.fake_codex, "yes executable"):
+            self.skipTest("yes is not a supported native executable")
 
     def tearDown(self) -> None:
         if hasattr(self, "tmux_shim"):
@@ -3234,6 +3989,19 @@ class InstallerStopSessionsTests(InstallerTestMixin, unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(managed.returncode, 0, managed.stderr or managed.stdout)
+        for _ in range(40):
+            owned_before = subprocess.run(
+                [str(self.tmux_shim), "has-session", "-t", "codex-owned"],
+                env=self.environment,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=8,
+            )
+            if owned_before.returncode == 0:
+                break
+            time.sleep(0.05)
+        self.assertEqual(owned_before.returncode, 0, owned_before.stderr)
         foreign = subprocess.run(
             [
                 str(self.tmux_shim),

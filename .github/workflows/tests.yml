@@ -37,6 +37,10 @@ jobs:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: requirements-dev.lock
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0
+        with:
+          go-version: "1.25.12"
+          check-latest: false
       - name: Install hash-locked quality tools
         run: >-
           python -m pip install --disable-pip-version-check --no-input
@@ -113,6 +117,29 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements-dev.lock
+      - name: Create a private Python for dependency trust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ci_python_root="$(mktemp -d "$GITHUB_WORKSPACE/.ci-python.XXXXXX")"
+          python -m venv --copies "$ci_python_root/venv"
+          ci_python="$ci_python_root/venv/bin/python"
+          test -f "$ci_python"
+          test ! -L "$ci_python"
+          "$ci_python" - <<'PY'
+          import runpy
+          import sys
+          from pathlib import Path
+
+          manager = runpy.run_path(
+              "skills/setup-codex-tmux-sessions/scripts/codex_tmux.py"
+          )
+          manager["validate_dependency_executable"](
+              Path(sys.executable).resolve(strict=True), "CI Python"
+          )
+          PY
+          printf '%s\n' "$ci_python_root/venv/bin" >> "$GITHUB_PATH"
       - name: Install hash-locked test tooling
         run: >-
           python -m pip install --disable-pip-version-check --no-input
@@ -151,12 +178,12 @@ jobs:
           python -m coverage report --show-missing --fail-under=72
 
   minimum_tmux:
-    name: Minimum tmux 2.6 compatibility
+    name: Minimum tmux 3.1c compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      TMUX_SOURCE_URL: https://github.com/tmux/tmux/releases/download/2.6/tmux-2.6.tar.gz
-      TMUX_SOURCE_SHA256: b17cd170a94d7b58c0698752e1f4f263ab6dc47425230df7e53a6435cc7cd7e8
+      TMUX_SOURCE_URL: https://github.com/tmux/tmux/releases/download/3.1c/tmux-3.1c.tar.gz
+      TMUX_SOURCE_SHA256: 918f7220447bef33a1902d4faff05317afd9db4ae1c9971bef5c787ac6c88386
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6
         with:
@@ -164,22 +191,45 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
         with:
           python-version: "3.14"
+      - name: Create a private Python for dependency trust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ci_python_root="$(mktemp -d "$GITHUB_WORKSPACE/.ci-python.XXXXXX")"
+          python -m venv --copies "$ci_python_root/venv"
+          ci_python="$ci_python_root/venv/bin/python"
+          test -f "$ci_python"
+          test ! -L "$ci_python"
+          "$ci_python" - <<'PY'
+          import runpy
+          import sys
+          from pathlib import Path
+
+          manager = runpy.run_path(
+              "skills/setup-codex-tmux-sessions/scripts/codex_tmux.py"
+          )
+          manager["validate_dependency_executable"](
+              Path(sys.executable).resolve(strict=True), "CI Python"
+          )
+          PY
+          printf '%s\n' "$ci_python_root/venv/bin" >> "$GITHUB_PATH"
       - name: Install tmux build prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             build-essential libevent-dev libncurses-dev pkg-config
-      - name: Build the hash-verified tmux 2.6 release
+      - name: Build the hash-verified tmux 3.1c release
         shell: bash
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/tmux-2.6.tar.gz"
-          prefix="$RUNNER_TEMP/tmux-2.6-install"
+          archive="$RUNNER_TEMP/tmux-3.1c.tar.gz"
+          prefix="$RUNNER_TEMP/tmux-3.1c-install"
           curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
             --output "$archive" "$TMUX_SOURCE_URL"
           printf '%s  %s\n' "$TMUX_SOURCE_SHA256" "$archive" | sha256sum --check -
           tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/tmux-2.6"
+          cd "$RUNNER_TEMP/tmux-3.1c"
           ./configure --prefix="$prefix"
           make --jobs=2
           make install
@@ -188,7 +238,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(tmux -V)" = "tmux 2.6"
+          test "$(tmux -V)" = "tmux 3.1c"
           CODEX_TMUX_MINIMUM_BINARY="$(command -v tmux)" \
             python -m unittest -v \
             tests.test_supply_chain.MinimumTmuxCompatibilityTests

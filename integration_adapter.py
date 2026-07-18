@@ -11,6 +11,8 @@ create a detached Codex session.  It is not a read-only inventory adapter.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -18,7 +20,12 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 from typing import Any, Iterable, Literal, Sequence, cast
+
+
+if sys.version_info < (3, 11):
+    raise RuntimeError("Python 3.11 or later is required")
 
 
 _VERSION_RE = re.compile(r"0\.2\.(?:0|[1-9][0-9]*)")
@@ -59,6 +66,174 @@ class UnknownOutcomeError(IntegrationAdapterError):
 
 class StartNotLiveError(IntegrationAdapterError):
     """A start reconciled to a closed durable record rather than a live target."""
+
+
+def _directory_open_flags() -> int:
+    """Return no-follow directory flags, or fail closed when unavailable."""
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise ValidationError("secure directory inspection is unavailable")
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _darwin_acl_has_unsafe_allow_entries(descriptor: int) -> bool:
+    """Return whether a Darwin descriptor grants access through an ACL allow.
+
+    POSIX mode bits encode the effective Linux ACL mask, but macOS extended
+    ACL allow entries are independent of ``st_mode`` and can grant traversal,
+    mutation, or inherited access. Deny-only entries do not grant access and
+    are accepted. Use descriptor APIs so a checked pathname cannot be swapped
+    before its ACL is examined.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        get_acl = libc.acl_get_fd_np
+        get_entry = libc.acl_get_entry
+        get_tag_type = libc.acl_get_tag_type
+        validate_acl = libc.acl_valid
+        free_acl = libc.acl_free
+        get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+        get_acl.restype = ctypes.c_void_p
+        get_entry.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        get_entry.restype = ctypes.c_int
+        get_tag_type.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+        get_tag_type.restype = ctypes.c_int
+        validate_acl.argtypes = (ctypes.c_void_p,)
+        validate_acl.restype = ctypes.c_int
+        free_acl.argtypes = (ctypes.c_void_p,)
+        free_acl.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        acl = get_acl(descriptor, 0x100)  # ACL_TYPE_EXTENDED from <sys/acl.h>
+        if not acl:
+            error_number = ctypes.get_errno()
+            if error_number == errno.ENOENT:
+                return False
+            raise OSError(error_number, "acl_get_fd_np failed")
+        try:
+            ctypes.set_errno(0)
+            if validate_acl(acl) != 0:
+                raise OSError(ctypes.get_errno(), "acl_valid failed")
+            entry = ctypes.c_void_p()
+            entry_selector = 0  # ACL_FIRST_ENTRY
+            entry_count = 0
+            while True:
+                if entry_count >= 4096:
+                    raise OSError(errno.E2BIG, "extended ACL contains too many entries")
+                ctypes.set_errno(0)
+                result = get_entry(acl, entry_selector, ctypes.byref(entry))
+                if result == -1:
+                    if entry_selector == -1 and ctypes.get_errno() == errno.EINVAL:
+                        return False
+                    raise OSError(ctypes.get_errno(), "acl_get_entry failed")
+                if result != 0:
+                    raise OSError(ctypes.get_errno(), "acl_get_entry failed")
+                entry_count += 1
+                entry_selector = -1  # ACL_NEXT_ENTRY
+                tag = ctypes.c_int()
+                ctypes.set_errno(0)
+                if get_tag_type(entry, ctypes.byref(tag)) != 0:
+                    raise OSError(ctypes.get_errno(), "acl_get_tag_type failed")
+                if tag.value == 2:  # ACL_EXTENDED_DENY
+                    continue
+                if tag.value == 1:  # ACL_EXTENDED_ALLOW
+                    return True
+                raise OSError(errno.EINVAL, "unsupported extended ACL entry")
+        finally:
+            ctypes.set_errno(0)
+            if free_acl(acl) != 0:
+                raise OSError(ctypes.get_errno(), "acl_free failed")
+    except (AttributeError, OSError) as exc:
+        raise ValidationError("Darwin ACL inspection is unavailable") from exc
+
+
+def _reject_darwin_unsafe_acl(descriptor: int, label: str) -> None:
+    """Fail closed on a macOS ACL allow entry."""
+    if _darwin_acl_has_unsafe_allow_entries(descriptor):
+        raise ValidationError(f"{label} has an unsafe extended ACL")
+
+
+def _validate_trusted_directory(
+    descriptor: int, metadata: os.stat_result, *, final: bool, label: str
+) -> None:
+    """Apply the owner/mode policy to one descriptor-bound directory."""
+    mode = stat.S_IMODE(metadata.st_mode)
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in {0, os.getuid()}:
+        raise ValidationError(f"{label} path is unsafe")
+    writable_by_others = bool(mode & 0o022)
+    root_sticky_ancestor = (
+        not final and metadata.st_uid == 0 and bool(mode & stat.S_ISVTX)
+    )
+    if writable_by_others and not root_sticky_ancestor:
+        raise ValidationError(f"{label} path is writable by another account")
+    _reject_darwin_unsafe_acl(descriptor, label)
+
+
+def _open_trusted_directory(path: Path, label: str) -> int:
+    """Open an absolute directory one component at a time without following links."""
+    if not path.is_absolute():
+        raise ValidationError(f"{label} path must be absolute")
+    parts = path.parts
+    try:
+        current_fd = os.open(path.anchor, _directory_open_flags())
+    except OSError as exc:
+        raise ValidationError(f"{label} path is unavailable") from exc
+    try:
+        if len(parts) == 1:
+            _validate_trusted_directory(
+                current_fd, os.fstat(current_fd), final=True, label=label
+            )
+            return current_fd
+        descendants = parts[1:]
+        for index, component in enumerate(descendants):
+            try:
+                next_fd = os.open(component, _directory_open_flags(), dir_fd=current_fd)
+            except OSError as exc:
+                raise ValidationError(f"{label} path is unsafe") from exc
+            os.close(current_fd)
+            current_fd = next_fd
+            _validate_trusted_directory(
+                current_fd,
+                os.fstat(current_fd),
+                final=index == len(descendants) - 1,
+                label=label,
+            )
+        return current_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
+
+
+def _validate_trusted_regular_file(path: Path, label: str) -> None:
+    """Check a regular file through its validated parent directory descriptor."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise ValidationError("secure launcher inspection is unavailable")
+    parent_fd = _open_trusted_directory(path.parent, label)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        try:
+            descriptor = os.open(path.name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise ValidationError(f"{label} is unavailable") from exc
+        try:
+            metadata = os.fstat(descriptor)
+            _reject_darwin_unsafe_acl(descriptor, label)
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(parent_fd)
+    mode = stat.S_IMODE(metadata.st_mode)
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid not in {0, os.getuid()}
+        or bool(mode & 0o022)
+        or not bool(mode & 0o111)
+    ):
+        raise ValidationError(f"{label} must be a trusted regular executable file")
 
 
 @dataclass(frozen=True)
@@ -110,6 +285,7 @@ def canonical_launcher(value: str | Path) -> str:
         raise ValidationError("launcher must already be a canonical path")
     if not stat.S_ISREG(metadata.st_mode) or not os.access(resolved, os.X_OK):
         raise ValidationError("launcher must be a regular executable file")
+    _validate_trusted_regular_file(resolved, "launcher")
     return str(resolved)
 
 
@@ -123,6 +299,7 @@ def _launcher_fingerprint(path: str) -> tuple[int, int, int, int, str]:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
             raise ValidationError("launcher must be a regular executable file")
+        _reject_darwin_unsafe_acl(descriptor, "launcher")
         digest = hashlib.sha256()
         while True:
             chunk = os.read(descriptor, 1024 * 1024)
@@ -176,6 +353,8 @@ def canonical_project(value: str) -> str:
         raise ValidationError("project must be an existing canonical directory")
     if _is_broad_directory(resolved):
         raise ValidationError("project must not be the filesystem root or user home")
+    descriptor = _open_trusted_directory(resolved, "project")
+    os.close(descriptor)
     return str(resolved)
 
 
@@ -455,7 +634,7 @@ class LocalStartAdapter:
         argv = (self._launcher, "start", name, project, "--", *codex_args)
         try:
             result = self._run(argv)
-        except (OSError, subprocess.TimeoutExpired):
+        except (KeyboardInterrupt, OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
 

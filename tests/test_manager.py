@@ -751,6 +751,102 @@ class CodexTmuxManagerTests(unittest.TestCase):
             "tmux path is writable by another account", writable_ancestor.stderr
         )
 
+    def test_preflight_codex_revalidates_account_home_trust(self) -> None:
+        """Account-home ownership and path trust must not drift after install."""
+        module_name = "codex_tmux_home_preflight_" + uuid.uuid4().hex
+        spec = importlib.util.spec_from_file_location(module_name, MANAGER)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+            base_config = module.load_config(self.config_path)
+
+            def manager_for(codex_home: Path):
+                return module.SessionManager(
+                    module.Config(
+                        path=base_config.path,
+                        path_device=base_config.path_device,
+                        path_inode=base_config.path_inode,
+                        tmux_binary=base_config.tmux_binary,
+                        python_binary=base_config.python_binary,
+                        codex_binary=base_config.codex_binary,
+                        codex_launcher=base_config.codex_launcher,
+                        codex_home=codex_home,
+                        dependency_hashes=base_config.dependency_hashes,
+                        session_prefix=base_config.session_prefix,
+                        manager_id=base_config.manager_id,
+                        default_directory=base_config.default_directory,
+                    )
+                )
+
+            manager = manager_for(self.codex_home)
+            original_mode = stat.S_IMODE(self.codex_home.stat().st_mode)
+            for mode in (0o770, 0o707):
+                with self.subTest(mode=oct(mode)):
+                    try:
+                        self.codex_home.chmod(mode)
+                        with mock.patch.object(manager, "preflight_dependency"):
+                            with self.assertRaisesRegex(
+                                module.ManagerError,
+                                "pinned Codex account home path is writable by another account",
+                            ):
+                                manager.preflight_codex()
+                    finally:
+                        self.codex_home.chmod(original_mode)
+
+            unsafe_parent = self.root / "unsafe-codex-home-parent"
+            unsafe_parent.mkdir(mode=0o700)
+            nested_home = unsafe_parent / "codex-account"
+            nested_home.mkdir(mode=0o700)
+            unsafe_parent.chmod(0o770)
+            try:
+                nested_manager = manager_for(nested_home)
+                with mock.patch.object(nested_manager, "preflight_dependency"):
+                    with self.assertRaisesRegex(
+                        module.ManagerError,
+                        "pinned Codex account home path is writable by another account",
+                    ):
+                        nested_manager.preflight_codex()
+            finally:
+                unsafe_parent.chmod(0o700)
+
+            target_descriptor: list[Optional[int]] = [None]
+            original_open = module.os.open
+            original_fstat = module.os.fstat
+
+            def capture_home_descriptor(*args: object, **kwargs: object) -> int:
+                descriptor = original_open(*args, **kwargs)
+                if Path(args[0]) == self.codex_home:
+                    target_descriptor[0] = descriptor
+                return descriptor
+
+            def wrong_owner_fstat(descriptor: int) -> object:
+                metadata = original_fstat(descriptor)
+                if descriptor == target_descriptor[0]:
+                    return mock.Mock(
+                        st_mode=metadata.st_mode,
+                        st_uid=os.getuid() + 1,
+                        st_dev=metadata.st_dev,
+                        st_ino=metadata.st_ino,
+                    )
+                return metadata
+
+            with (
+                mock.patch.object(
+                    module.os, "open", side_effect=capture_home_descriptor
+                ),
+                mock.patch.object(module.os, "fstat", side_effect=wrong_owner_fstat),
+                mock.patch.object(manager, "preflight_dependency"),
+            ):
+                with self.assertRaisesRegex(
+                    module.ManagerError, "pinned Codex account home path is unsafe"
+                ):
+                    manager.preflight_codex()
+        finally:
+            sys.modules.pop(module_name, None)
+
     def test_runtime_rejects_launcher_tampering_and_tmux_downgrade(self) -> None:
         launcher = self.root / "pinned-launcher"
         self._write_executable(
@@ -770,18 +866,36 @@ class CodexTmuxManagerTests(unittest.TestCase):
         self.assertEqual(drift.returncode, 1)
         self.assertIn("Codex account launcher hash", drift.stderr)
 
-        old_tmux = self.root / "tmux-2.5"
-        self._write_executable(old_tmux, "#!/bin/sh\necho 'tmux 2.5'\n")
+        old_tmux = self.root / "tmux-3.1b"
+        self._write_executable(old_tmux, "#!/bin/sh\necho 'tmux 3.1b'\n")
         config = json.loads(self.config_path.read_text(encoding="utf-8"))
         config["tmux_binary"] = str(old_tmux)
         self.refresh_dependency_hash(config, "tmux_binary")
-        old_tmux_config = self.root / "tmux-2.5.json"
+        old_tmux_config = self.root / "tmux-3.1b.json"
         old_tmux_config.write_text(json.dumps(config), encoding="utf-8")
 
         downgraded = self.manager("list", config_path=old_tmux_config)
 
         self.assertEqual(downgraded.returncode, 1)
-        self.assertIn("tmux >= 2.6 is required", downgraded.stderr)
+        self.assertIn("tmux >= 3.1c is required", downgraded.stderr)
+
+    def test_runtime_accepts_exact_supported_tmux_floor(self) -> None:
+        floor_tmux = self.root / "tmux-3.1c"
+        self._write_executable(
+            floor_tmux,
+            "#!/bin/sh\n"
+            'if [ "$1" = "-V" ]; then echo \'tmux 3.1c\'; exit 0; fi\n'
+            'exec {} "$@"\n'.format(shlex.quote(str(self.tmux_shim))),
+        )
+        config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        config["tmux_binary"] = str(floor_tmux)
+        self.refresh_dependency_hash(config, "tmux_binary")
+        floor_config = self.root / "tmux-3.1c.json"
+        floor_config.write_text(json.dumps(config), encoding="utf-8")
+
+        result = self.manager("list", config_path=floor_config)
+
+        self.assert_ok(result)
 
     def test_runtime_accepts_supported_tmux_next_version_format(self) -> None:
         next_tmux = self.root / "tmux-next-3.6"
@@ -803,7 +917,14 @@ class CodexTmuxManagerTests(unittest.TestCase):
 
     def test_runtime_rejects_prerelease_at_minimum_tmux_boundary(self) -> None:
         for index, output in enumerate(
-            ("tmux 2.6-rc", "tmux 2.6-rc1", "tmux next-2.6")
+            (
+                "tmux 3.1",
+                "tmux 3.1a",
+                "tmux 3.1b",
+                "tmux 3.1-rc",
+                "tmux 3.1-rc1",
+                "tmux next-3.1",
+            )
         ):
             with self.subTest(output=output):
                 prerelease_tmux = self.root / "tmux-minimum-prerelease-{}".format(index)
@@ -824,7 +945,7 @@ class CodexTmuxManagerTests(unittest.TestCase):
                 result = self.manager("list", config_path=config_path)
 
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("tmux >= 2.6 final is required", result.stderr)
+                self.assertIn("tmux >= 3.1c is required", result.stderr)
 
     def test_invalid_pinned_binary_fails_mutations_before_any_launch(self) -> None:
         cases: list[tuple[str, object, str]] = [
@@ -1876,6 +1997,9 @@ class CodexTmuxManagerTests(unittest.TestCase):
                         str(gate_stat.st_dev),
                         str(gate_stat.st_ino),
                         str(self.fake_codex.resolve()),
+                        hashlib.sha256(self.fake_codex.read_bytes()).hexdigest(),
+                        str(self.fake_codex.resolve()),
+                        hashlib.sha256(self.fake_codex.read_bytes()).hexdigest(),
                         str(project),
                         str(project_stat.st_dev),
                         str(project_stat.st_ino),
@@ -3384,8 +3508,9 @@ class CodexTmuxManagerTests(unittest.TestCase):
             "    except ValueError:\n"
             "        marker = -1\n"
             "    gate_child = (\n"
-            "        marker >= 2\n"
-            "        and arguments[marker - 2] == {!r}\n"
+            "        marker >= 3\n"
+            "        and arguments[marker - 3] == {!r}\n"
+            "        and arguments[marker - 2] == '-I'\n"
             "        and arguments[marker - 1] == {!r}\n"
             "    )\n"
             "    Path({!r}).write_text(\n"
@@ -3506,7 +3631,7 @@ class CodexTmuxManagerTests(unittest.TestCase):
         self.assertFalse(consumed)
         self.assertLess(elapsed, 1.0)
 
-    def test_config_alias_policy_allows_only_a_root_owned_system_alias(self) -> None:
+    def test_config_alias_policy_allows_only_the_fixed_macos_var_alias(self) -> None:
         module_name = "codex_tmux_alias_policy_" + uuid.uuid4().hex
         spec = importlib.util.spec_from_file_location(module_name, MANAGER)
         self.assertIsNotNone(spec)
@@ -3521,7 +3646,22 @@ class CodexTmuxManagerTests(unittest.TestCase):
         resolved = Path("/private/var/codex-manager/config.json")
         try:
             spec.loader.exec_module(module)
+            self.assertEqual(
+                module.canonical_config_path(self.config_path), self.config_path
+            )
+
+            original_open = module.os.open
+
+            def open_trusted_fixture(*_args: object, **_kwargs: object) -> int:
+                return original_open(
+                    "/",
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                )
+
             with (
+                mock.patch.object(module, "MACOS_FIXED_VAR_ALIAS", True),
                 mock.patch.object(
                     module.os,
                     "lstat",
@@ -3532,20 +3672,46 @@ class CodexTmuxManagerTests(unittest.TestCase):
                     ),
                 ),
                 mock.patch.object(module.os, "stat", return_value=root_directory),
+                mock.patch.object(module.os, "readlink", return_value="private/var"),
+                mock.patch.object(module.os, "open", side_effect=open_trusted_fixture),
                 mock.patch.object(
                     module.Path, "resolve", autospec=True, return_value=resolved
                 ),
+                mock.patch.object(
+                    module, "trusted_directory_identity"
+                ) as trusted_parent,
             ):
                 self.assertEqual(module.canonical_config_path(requested), resolved)
+                trusted_parent.assert_called_once_with(resolved.parent, "config parent")
 
-            with (
-                mock.patch.object(module.os, "lstat", return_value=user_alias),
-                mock.patch.object(module.os, "stat", return_value=root_directory),
+            for alias, target in (
+                (user_alias, "private/var"),
+                (trusted_alias, "/private/var"),
+                (trusted_alias, "private/other"),
             ):
                 with self.assertRaisesRegex(
                     module.ManagerError, "config path contains an unsafe symlink"
                 ):
-                    module.canonical_config_path(requested)
+                    with (
+                        mock.patch.object(module, "MACOS_FIXED_VAR_ALIAS", True),
+                        mock.patch.object(module.os, "lstat", return_value=alias),
+                        mock.patch.object(
+                            module.os, "stat", return_value=root_directory
+                        ),
+                        mock.patch.object(module.os, "readlink", return_value=target),
+                    ):
+                        module.canonical_config_path(requested)
+
+            with (
+                mock.patch.object(module, "MACOS_FIXED_VAR_ALIAS", True),
+                mock.patch.object(module.os, "lstat", return_value=trusted_alias),
+                mock.patch.object(module.os, "stat", return_value=root_directory),
+                mock.patch.object(module.os, "readlink", return_value="private/var"),
+            ):
+                with self.assertRaisesRegex(
+                    module.ManagerError, "config path contains an unsafe symlink"
+                ):
+                    module.canonical_config_path(Path("/trusted/alias/config.json"))
         finally:
             sys.modules.pop(module_name, None)
 

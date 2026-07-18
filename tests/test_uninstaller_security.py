@@ -205,8 +205,18 @@ class UninstallerSecurityTest(unittest.TestCase):
 
             self.assertTrue(stopped)
             argv = run_mock.call_args.args[0]
-            self.assertEqual(argv[0], str(pinned_python))
-            self.assertEqual(argv[-2:], ["stop-all", "--yes"])
+            self.assertEqual(
+                argv,
+                [
+                    str(pinned_python),
+                    "-I",
+                    str(data_path),
+                    "--config",
+                    str(config_path),
+                    "stop-all",
+                    "--yes",
+                ],
+            )
 
             with (
                 mock.patch.object(

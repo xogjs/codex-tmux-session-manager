@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -165,6 +167,82 @@ def fail(message: str) -> NoReturn:
     raise RuntimeError(terminal_safe(message))
 
 
+def descriptor_acl_error(descriptor: int) -> Optional[str]:
+    """Return a fail-closed error for an unsafe macOS extended ACL."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        get_acl = library.acl_get_fd_np
+        get_entry = library.acl_get_entry
+        get_tag = library.acl_get_tag_type
+        validate_acl = library.acl_valid
+        free_acl = library.acl_free
+    except (AttributeError, OSError):
+        return "extended ACL validation is unavailable"
+    get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+    get_acl.restype = ctypes.c_void_p
+    get_entry.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    get_entry.restype = ctypes.c_int
+    get_tag.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+    get_tag.restype = ctypes.c_int
+    validate_acl.argtypes = (ctypes.c_void_p,)
+    validate_acl.restype = ctypes.c_int
+    free_acl.argtypes = (ctypes.c_void_p,)
+    free_acl.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = get_acl(descriptor, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        return (
+            None
+            if ctypes.get_errno() == errno.ENOENT
+            else "cannot inspect extended ACL"
+        )
+    problem: Optional[str] = None
+    try:
+        ctypes.set_errno(0)
+        if validate_acl(acl) != 0:
+            problem = "extended ACL is invalid"
+        entry_id = 0  # ACL_FIRST_ENTRY
+        entry_count = 0
+        while problem is None:
+            if entry_count >= 4096:
+                problem = "extended ACL contains too many entries"
+                break
+            entry = ctypes.c_void_p()
+            ctypes.set_errno(0)
+            result = get_entry(acl, entry_id, ctypes.byref(entry))
+            if result == 0:  # macOS reports success as zero.
+                entry_count += 1
+                tag = ctypes.c_int()
+                if get_tag(entry, ctypes.byref(tag)) != 0:
+                    problem = "cannot inspect extended ACL entry"
+                elif tag.value == 1:  # ACL_EXTENDED_ALLOW
+                    problem = "extended ACL grants additional access"
+                elif tag.value != 2:  # ACL_EXTENDED_DENY
+                    problem = "extended ACL contains an unsupported entry"
+                entry_id = -1  # ACL_NEXT_ENTRY
+            elif result == -1 and entry_id == -1 and ctypes.get_errno() == errno.EINVAL:
+                break
+            else:
+                problem = "cannot enumerate extended ACL"
+    finally:
+        ctypes.set_errno(0)
+        if free_acl(acl) != 0 and problem is None:
+            problem = "cannot release extended ACL"
+    return problem
+
+
+def validate_descriptor_acl(descriptor: int, label: str) -> None:
+    problem = descriptor_acl_error(descriptor)
+    if problem is not None:
+        fail("refusing {}: {}".format(label, problem))
+
+
 def lexical_path(value: Path, label: str) -> Path:
     expanded = value.expanduser()
     if not expanded.is_absolute():
@@ -187,22 +265,35 @@ def _components(path: Path) -> Iterator[Path]:
         yield current
 
 
-def _safe_metadata(path: Path, label: str, require_directory: bool) -> None:
+def _safe_metadata(path: Path, label: str, require_directory: bool) -> bool:
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("secure {} validation is unavailable".format(label))
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    if require_directory:
+        if not hasattr(os, "O_DIRECTORY"):
+            fail("secure {} validation is unavailable".format(label))
+        flags |= os.O_DIRECTORY
     try:
-        metadata = os.lstat(str(path))
+        descriptor = os.open(str(path), flags)
     except FileNotFoundError:
-        return
-    if stat.S_ISLNK(metadata.st_mode):
-        fail("refusing symlink in {} path: {}".format(label, path))
-    if require_directory and not stat.S_ISDIR(metadata.st_mode):
-        fail("{} path component is not a directory: {}".format(label, path))
-    if metadata.st_uid not in (os.getuid(), 0):
-        fail("refusing {} owned by another account: {}".format(label, path))
-    writable_by_others = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    if writable_by_others and not (
-        metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
-    ):
-        fail("refusing {} writable by another account: {}".format(label, path))
+        return False
+    except OSError as exc:
+        fail("refusing unsafe {} path: {}".format(label, exc))
+    try:
+        metadata = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        if require_directory and not stat.S_ISDIR(metadata.st_mode):
+            fail("{} path component is not a directory: {}".format(label, path))
+        if metadata.st_uid not in (os.getuid(), 0):
+            fail("refusing {} owned by another account: {}".format(label, path))
+        writable_by_others = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if writable_by_others and not (
+            metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
+        ):
+            fail("refusing {} writable by another account: {}".format(label, path))
+    finally:
+        os.close(descriptor)
+    return True
 
 
 def validate_path(path: Path, label: str, leaf_may_be_missing: bool = True) -> None:
@@ -211,14 +302,11 @@ def validate_path(path: Path, label: str, leaf_may_be_missing: bool = True) -> N
     for index, component in enumerate(components):
         if missing_seen:
             continue
-        try:
-            os.lstat(str(component))
-        except FileNotFoundError:
+        if not _safe_metadata(component, label, index < len(components) - 1):
             missing_seen = True
             if index == len(components) - 1 and not leaf_may_be_missing:
                 fail("{} does not exist: {}".format(label, path))
             continue
-        _safe_metadata(component, label, index < len(components) - 1)
 
 
 def validated_executable_path(value: Path, label: str) -> Path:
@@ -233,6 +321,20 @@ def validated_executable_path(value: Path, label: str) -> Path:
             fail("{} does not exist: {}".format(label, path))
         if stat.S_ISLNK(metadata.st_mode):
             fail("refusing symlink in {} path: {}".format(label, component))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        if component != path:
+            if not hasattr(os, "O_DIRECTORY"):
+                fail("secure {} validation is unavailable".format(label))
+            flags |= os.O_DIRECTORY
+        try:
+            descriptor = os.open(str(component), flags)
+        except OSError as exc:
+            fail("cannot inspect {}: {}".format(label, exc))
+        try:
+            metadata = os.fstat(descriptor)
+            validate_descriptor_acl(descriptor, label)
+        finally:
+            os.close(descriptor)
         if component != path and not stat.S_ISDIR(metadata.st_mode):
             fail("{} path component is not a directory: {}".format(label, component))
         if metadata.st_uid not in (os.getuid(), 0):
@@ -260,7 +362,6 @@ def validated_executable_path(value: Path, label: str) -> Path:
             sticky_root or homebrew_component
         ):
             fail("refusing {} writable by another account: {}".format(label, component))
-    metadata = os.lstat(str(path))
     if not stat.S_ISREG(metadata.st_mode) or not os.access(str(path), os.X_OK):
         fail("{} is not an executable file: {}".format(label, path))
     return path
@@ -355,6 +456,7 @@ def operation_lock(*resources: Path) -> Iterator[None]:
             except FileExistsError:
                 pass
         metadata = os.lstat(str(lock_root))
+        _safe_metadata(lock_root, "installer lock root", True)
         if (
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_uid != os.getuid()
@@ -371,17 +473,17 @@ def operation_lock(*resources: Path) -> Iterator[None]:
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             fd = os.open(str(lock_path), flags, 0o600)
+            fds.append(fd)
             metadata = os.fstat(fd)
+            validate_descriptor_acl(fd, "installer lock")
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid not in (
                 os.getuid(),
                 0,
             ):
-                os.close(fd)
                 fail("refusing unsafe installer lock {}".format(lock_path))
             if metadata.st_uid == os.getuid():
                 os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
-            fds.append(fd)
         yield
     finally:
         for fd in reversed(fds):
@@ -401,11 +503,13 @@ def atomic_write_bytes(
     fd, temporary = tempfile.mkstemp(
         prefix=".{}-".format(path.name), dir=str(path.parent)
     )
-    metadata = os.fstat(fd)
-    identity = (metadata.st_dev, metadata.st_ino)
     try:
+        metadata = os.fstat(fd)
+        identity = (metadata.st_dev, metadata.st_ino)
+        validate_descriptor_acl(fd, label)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            fd = -1
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -423,6 +527,8 @@ def atomic_write_bytes(
         fsync_parent(path)
         return identity
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         try:
             os.unlink(temporary)
         except FileNotFoundError:
@@ -603,6 +709,7 @@ def _open_registry_parent(config_dir: Path) -> int:
         fail("cannot open session registry parent path: {}".format(exc))
     try:
         _validate_registry_ancestor(os.fstat(current_fd), final=len(parts) == 1)
+        validate_descriptor_acl(current_fd, "session registry parent path")
         for index, component in enumerate(parts[1:]):
             try:
                 next_fd = os.open(
@@ -614,6 +721,7 @@ def _open_registry_parent(config_dir: Path) -> int:
                 fail("session registry parent path is unsafe: {}".format(exc))
             os.close(current_fd)
             current_fd = next_fd
+            validate_descriptor_acl(current_fd, "session registry parent path")
             _validate_registry_ancestor(
                 os.fstat(current_fd), final=index == len(parts[1:]) - 1
             )
@@ -644,6 +752,7 @@ def _read_registry_file(directory_fd: int, filename: str, label: str) -> FileSta
         fail("{} is unsafe: {}".format(label, exc))
     try:
         before = os.fstat(file_fd)
+        validate_descriptor_acl(file_fd, label)
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_uid != os.getuid()
@@ -691,6 +800,7 @@ def _read_registry_file(directory_fd: int, filename: str, label: str) -> FileSta
 
 def _registry_lock_state(directory_fd: int, lock_fd: int) -> FileState:
     metadata = os.fstat(lock_fd)
+    validate_descriptor_acl(lock_fd, "session registry lock")
     if (
         not stat.S_ISREG(metadata.st_mode)
         or metadata.st_uid != os.getuid()
@@ -804,6 +914,7 @@ def _read_registry_gate(
             fail("session launch gate is unsafe: {}".format(exc))
     try:
         before = os.fstat(gate_fd)
+        validate_descriptor_acl(gate_fd, "session launch gate")
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_uid != os.getuid()
@@ -925,6 +1036,7 @@ def _snapshot_registry_files(
 
 def _require_registry_directory(state: RegistryState) -> None:
     opened = os.fstat(state.directory_fd)
+    validate_descriptor_acl(state.directory_fd, "session registry directory")
     try:
         entry = os.stat(
             state.directory_name,
@@ -1026,6 +1138,7 @@ def locked_session_registry(
         fail("session registry escaped its config directory")
     parent_fd = _open_registry_parent(config_dir)
     parent_metadata = os.fstat(parent_fd)
+    validate_descriptor_acl(parent_fd, "session registry parent")
     if (parent_metadata.st_dev, parent_metadata.st_ino) != expected_parent_identity:
         os.close(parent_fd)
         fail("session registry config directory identity changed; retry")
@@ -1043,6 +1156,7 @@ def locked_session_registry(
             yield None
             return
         directory_metadata = os.fstat(directory_fd)
+        validate_descriptor_acl(directory_fd, "session registry directory")
         directory_identity = (
             directory_metadata.st_dev,
             directory_metadata.st_ino,
@@ -1210,6 +1324,7 @@ def secure_dependency_digest(path: Path, label: str) -> str:
         fail("cannot hash {}: {}".format(label, exc))
     try:
         before = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_uid not in (os.getuid(), 0)
@@ -1351,6 +1466,7 @@ def _collect_tree_entries(
             )
             try:
                 opened = os.fstat(child_fd)
+                validate_descriptor_acl(child_fd, "skill destination")
                 if not stat.S_ISDIR(opened.st_mode) or (
                     opened.st_dev,
                     opened.st_ino,
@@ -1377,6 +1493,7 @@ def _collect_tree_entries(
             )
             try:
                 opened = os.fstat(child_fd)
+                validate_descriptor_acl(child_fd, "skill destination")
                 if not stat.S_ISREG(opened.st_mode) or (
                     opened.st_dev,
                     opened.st_ino,
@@ -1416,6 +1533,7 @@ def _tree_records(path: Path) -> List[Tuple[str, bytes, int, bytes]]:
         fail("safe tree inspection is unavailable on this platform")
     root_fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        validate_descriptor_acl(root_fd, "skill destination")
         if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
             fail("skill destination is not a directory: {}".format(path))
         records: List[Tuple[str, bytes, int, bytes]] = []
@@ -1479,7 +1597,27 @@ class Rollback:
         self._replacement_lock_fds: List[int] = []
         self._temporary = Path(
             tempfile.mkdtemp(prefix="{}-uninstall-rollback-".format(TOOL))
-        )
+        ).resolve(strict=True)
+        temporary_fd = os.open(str(self._temporary), _registry_directory_open_flags())
+        try:
+            os.fchmod(temporary_fd, 0o700)
+            validate_descriptor_acl(temporary_fd, "rollback temporary directory")
+            metadata = os.fstat(temporary_fd)
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o700
+            ):
+                fail("refusing unsafe rollback temporary directory")
+        except BaseException:
+            os.close(temporary_fd)
+            try:
+                os.rmdir(self._temporary)
+            except OSError:
+                pass
+            raise
+        else:
+            os.close(temporary_fd)
 
     def capture(self, path: Path, label: str) -> None:
         validate_path(path, label)
@@ -1493,8 +1631,10 @@ class Rollback:
             backup = self._temporary / str(len(self._snapshots))
             if is_directory:
                 shutil.copytree(path, backup, symlinks=True, copy_function=shutil.copy2)
+                _tree_records(backup)
             else:
                 shutil.copy2(path, backup)
+                capture_file_state(backup, "rollback backup")
         original_identity = file_identity(path) if path.exists() else None
         self._snapshots.append(
             Snapshot(path, backup, is_directory, original_identity=original_identity)
@@ -1508,30 +1648,39 @@ class Rollback:
         backup = self._temporary / str(len(self._snapshots))
         backup.mkdir(mode=0o700)
         backup.chmod(0o700)
-        for filename, (_identity, content) in sorted(state.files.items()):
-            destination = backup / filename
-            fd = os.open(
-                str(destination),
-                os.O_WRONLY
-                | os.O_CREAT
-                | os.O_EXCL
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            try:
-                os.fchmod(fd, 0o600)
-                offset = 0
-                while offset < len(content):
-                    written = os.write(fd, content[offset:])
-                    if written <= 0:
-                        fail("could not snapshot session registry")
-                    offset += written
-                os.fsync(fd)
-            finally:
-                os.close(fd)
         backup_fd = os.open(str(backup), _registry_directory_open_flags())
         try:
+            validate_descriptor_acl(backup_fd, "rollback registry backup")
+            backup_metadata = os.fstat(backup_fd)
+            if (
+                not stat.S_ISDIR(backup_metadata.st_mode)
+                or backup_metadata.st_uid != os.getuid()
+                or stat.S_IMODE(backup_metadata.st_mode) != 0o700
+            ):
+                fail("refusing unsafe rollback registry backup")
+            for filename, (_identity, content) in sorted(state.files.items()):
+                fd = os.open(
+                    filename,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=backup_fd,
+                )
+                try:
+                    os.fchmod(fd, 0o600)
+                    validate_descriptor_acl(fd, "rollback registry backup file")
+                    offset = 0
+                    while offset < len(content):
+                        written = os.write(fd, content[offset:])
+                        if written <= 0:
+                            fail("could not snapshot session registry")
+                        offset += written
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             _fsync_fd(backup_fd)
         finally:
             os.close(backup_fd)
@@ -1587,6 +1736,7 @@ class Rollback:
                 dir_fd=parent_fd,
             )
             os.fchmod(staged_fd, 0o700)
+            validate_descriptor_acl(staged_fd, "rollback staged registry")
             replacement_lock_fd = os.open(
                 REGISTRY_LOCK,
                 os.O_RDWR | os.O_CREAT | os.O_EXCL | _registry_file_open_flags(),
@@ -1595,6 +1745,9 @@ class Rollback:
             )
             created_names.append(REGISTRY_LOCK)
             os.fchmod(replacement_lock_fd, 0o600)
+            validate_descriptor_acl(
+                replacement_lock_fd, "rollback replacement registry lock"
+            )
             fcntl.flock(replacement_lock_fd, fcntl.LOCK_EX)
             for filename, content in sorted(files.items()):
                 if filename == REGISTRY_LOCK:
@@ -1619,6 +1772,7 @@ class Rollback:
                 created_names.append(filename)
                 try:
                     os.fchmod(descriptor, 0o600)
+                    validate_descriptor_acl(descriptor, "rollback registry file")
                     offset = 0
                     while offset < len(content):
                         written = os.write(descriptor, content[offset:])
@@ -1725,8 +1879,10 @@ class Rollback:
                         shutil.copytree(
                             backup, path, symlinks=True, copy_function=shutil.copy2
                         )
+                        _tree_records(path)
                     else:
                         shutil.copy2(backup, path)
+                        capture_file_state(path, "rollback destination")
             except BaseException as exc:
                 self._restore_failures.append((path, exc))
         if self._restore_failures:
@@ -2034,7 +2190,7 @@ def stop_sessions(
         != expected_python_digest
     ):
         fail("installed manager Python interpreter hash does not match the manifest")
-    base = [str(python_binary), str(data_path), "--config", str(config_path)]
+    base = [str(python_binary), "-I", str(data_path), "--config", str(config_path)]
     if dry_run:
         listed = subprocess.run(
             base + ["list", "--json"],

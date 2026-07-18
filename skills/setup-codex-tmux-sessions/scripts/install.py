@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -53,12 +56,21 @@ SUPPORTED_HOMEBREW_PREFIXES = (
     Path("/home/linuxbrew/.linuxbrew"),
 )
 MINIMUM_PYTHON = (3, 11)
+NATIVE_HOST_PLATFORM = sys.platform
 DEPENDENCY_HASH_KEYS = {
     "python_binary",
     "tmux_binary",
     "codex_binary",
     "codex_launcher",
 }
+MAX_NATIVE_LOAD_COMMANDS = 4096
+MAX_NATIVE_FAT_ARCHITECTURES = 128
+MAX_NATIVE_HOST_SLICES = 8
+MAX_NATIVE_TABLE_SIZE = 64 * 1024 * 1024
+MINIMUM_TMUX_VERSION = (3, 1, 3)  # tmux 3.1c; earlier upstream is vulnerable.
+ELF64_HEADER_SIZE = 64
+ELF64_PROGRAM_HEADER_SIZE = 56
+MACHO64_HEADER_SIZE = 32
 
 
 def default_shell_rc() -> Path:
@@ -93,7 +105,10 @@ def parser() -> argparse.ArgumentParser:
     p = TerminalSafeArgumentParser(
         prog="install.py", description="Install the Codex tmux session manager."
     )
-    p.add_argument("--codex-bin", help="Path to the unwrapped Codex executable.")
+    p.add_argument(
+        "--codex-bin",
+        help="Path to a native Codex executable or recognized official npm wrapper.",
+    )
     p.add_argument("--tmux-bin", help="Path to tmux (defaults to PATH lookup).")
     p.add_argument(
         "--codex-home",
@@ -175,6 +190,82 @@ def fail(message: str) -> NoReturn:
     raise RuntimeError(terminal_safe(message))
 
 
+def descriptor_acl_error(descriptor: int) -> Optional[str]:
+    """Return a fail-closed error for an unsafe macOS extended ACL."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        get_acl = library.acl_get_fd_np
+        get_entry = library.acl_get_entry
+        get_tag = library.acl_get_tag_type
+        validate_acl = library.acl_valid
+        free_acl = library.acl_free
+    except (AttributeError, OSError):
+        return "extended ACL validation is unavailable"
+    get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+    get_acl.restype = ctypes.c_void_p
+    get_entry.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    get_entry.restype = ctypes.c_int
+    get_tag.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+    get_tag.restype = ctypes.c_int
+    validate_acl.argtypes = (ctypes.c_void_p,)
+    validate_acl.restype = ctypes.c_int
+    free_acl.argtypes = (ctypes.c_void_p,)
+    free_acl.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = get_acl(descriptor, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        return (
+            None
+            if ctypes.get_errno() == errno.ENOENT
+            else "cannot inspect extended ACL"
+        )
+    problem: Optional[str] = None
+    try:
+        ctypes.set_errno(0)
+        if validate_acl(acl) != 0:
+            problem = "extended ACL is invalid"
+        entry_id = 0  # ACL_FIRST_ENTRY
+        entry_count = 0
+        while problem is None:
+            if entry_count >= 4096:
+                problem = "extended ACL contains too many entries"
+                break
+            entry = ctypes.c_void_p()
+            ctypes.set_errno(0)
+            result = get_entry(acl, entry_id, ctypes.byref(entry))
+            if result == 0:  # macOS reports success as zero.
+                entry_count += 1
+                tag = ctypes.c_int()
+                if get_tag(entry, ctypes.byref(tag)) != 0:
+                    problem = "cannot inspect extended ACL entry"
+                elif tag.value == 1:  # ACL_EXTENDED_ALLOW
+                    problem = "extended ACL grants additional access"
+                elif tag.value != 2:  # ACL_EXTENDED_DENY
+                    problem = "extended ACL contains an unsupported entry"
+                entry_id = -1  # ACL_NEXT_ENTRY
+            elif result == -1 and entry_id == -1 and ctypes.get_errno() == errno.EINVAL:
+                break
+            else:
+                problem = "cannot enumerate extended ACL"
+    finally:
+        ctypes.set_errno(0)
+        if free_acl(acl) != 0 and problem is None:
+            problem = "cannot release extended ACL"
+    return problem
+
+
+def validate_descriptor_acl(descriptor: int, label: str) -> None:
+    problem = descriptor_acl_error(descriptor)
+    if problem is not None:
+        fail("refusing {}: {}".format(label, problem))
+
+
 def lexical_path(value: Path, label: str) -> Path:
     expanded = value.expanduser()
     if not expanded.is_absolute():
@@ -198,24 +289,37 @@ def _components(path: Path) -> Iterator[Path]:
         yield current
 
 
-def _safe_metadata(path: Path, label: str, require_directory: bool) -> None:
+def _safe_metadata(path: Path, label: str, require_directory: bool) -> bool:
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("secure {} validation is unavailable".format(label))
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    if require_directory:
+        if not hasattr(os, "O_DIRECTORY"):
+            fail("secure {} validation is unavailable".format(label))
+        flags |= os.O_DIRECTORY
     try:
-        metadata = os.lstat(str(path))
+        descriptor = os.open(str(path), flags)
     except FileNotFoundError:
-        return
-    if stat.S_ISLNK(metadata.st_mode):
-        fail("refusing symlink in {} path: {}".format(label, path))
-    if require_directory and not stat.S_ISDIR(metadata.st_mode):
-        fail("{} path component is not a directory: {}".format(label, path))
-    if metadata.st_uid not in (os.getuid(), 0):
-        fail("refusing {} owned by another account: {}".format(label, path))
-    writable_by_others = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    # A root-owned sticky directory such as /tmp cannot be used by another
-    # account to replace this account's entries.  Other writable directories can.
-    if writable_by_others and not (
-        metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
-    ):
-        fail("refusing {} writable by another account: {}".format(label, path))
+        return False
+    except OSError as exc:
+        fail("refusing unsafe {} path: {}".format(label, exc))
+    try:
+        metadata = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        if require_directory and not stat.S_ISDIR(metadata.st_mode):
+            fail("{} path component is not a directory: {}".format(label, path))
+        if metadata.st_uid not in (os.getuid(), 0):
+            fail("refusing {} owned by another account: {}".format(label, path))
+        writable_by_others = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        # A root-owned sticky directory such as /tmp cannot be used by another
+        # account to replace this account's entries.  Other writable directories can.
+        if writable_by_others and not (
+            metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
+        ):
+            fail("refusing {} writable by another account: {}".format(label, path))
+    finally:
+        os.close(descriptor)
+    return True
 
 
 def validate_path(path: Path, label: str, leaf_may_be_missing: bool = True) -> None:
@@ -225,14 +329,11 @@ def validate_path(path: Path, label: str, leaf_may_be_missing: bool = True) -> N
     for index, component in enumerate(components):
         if missing_seen:
             continue
-        try:
-            os.lstat(str(component))
-        except FileNotFoundError:
+        if not _safe_metadata(component, label, index < len(components) - 1):
             missing_seen = True
             if index == len(components) - 1 and not leaf_may_be_missing:
                 fail("{} does not exist: {}".format(label, path))
             continue
-        _safe_metadata(component, label, index < len(components) - 1)
 
 
 def ensure_directory(path: Path, label: str, mode: int = 0o700) -> None:
@@ -342,6 +443,7 @@ def operation_lock(*resources: Path) -> Iterator[None]:
             except FileExistsError:
                 pass
         metadata = os.lstat(str(lock_root))
+        _safe_metadata(lock_root, "installer lock root", True)
         if (
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_uid != os.getuid()
@@ -358,17 +460,17 @@ def operation_lock(*resources: Path) -> Iterator[None]:
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             fd = os.open(str(lock_path), flags, 0o600)
+            fds.append(fd)
             metadata = os.fstat(fd)
+            validate_descriptor_acl(fd, "installer lock")
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid not in (
                 os.getuid(),
                 0,
             ):
-                os.close(fd)
                 fail("refusing unsafe installer lock {}".format(lock_path))
             if metadata.st_uid == os.getuid():
                 os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
-            fds.append(fd)
         yield
     finally:
         for fd in reversed(fds):
@@ -387,6 +489,20 @@ def validated_executable_path(value: Path, label: str) -> Path:
             fail("{} does not exist: {}".format(label, path))
         if stat.S_ISLNK(metadata.st_mode):
             fail("refusing symlink in {} path: {}".format(label, component))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        if component != path:
+            if not hasattr(os, "O_DIRECTORY"):
+                fail("secure {} validation is unavailable".format(label))
+            flags |= os.O_DIRECTORY
+        try:
+            descriptor = os.open(str(component), flags)
+        except OSError as exc:
+            fail("cannot inspect {}: {}".format(label, exc))
+        try:
+            metadata = os.fstat(descriptor)
+            validate_descriptor_acl(descriptor, label)
+        finally:
+            os.close(descriptor)
         if component != path and not stat.S_ISDIR(metadata.st_mode):
             fail("{} path component is not a directory: {}".format(label, component))
         if metadata.st_uid not in (os.getuid(), 0):
@@ -414,7 +530,6 @@ def validated_executable_path(value: Path, label: str) -> Path:
             sticky_root or homebrew_component
         ):
             fail("refusing {} writable by another account: {}".format(label, component))
-    metadata = os.lstat(str(path))
     if not stat.S_ISREG(metadata.st_mode) or not os.access(str(path), os.X_OK):
         fail("{} is not an executable file: {}".format(label, path))
     return path
@@ -428,8 +543,8 @@ def executable(value: Optional[str], name: str) -> str:
     return str(path)
 
 
-def tmux_version(tmux_bin: str) -> Tuple[int, int]:
-    """Return the tmux major/minor version from its argv-safe version probe."""
+def tmux_version(tmux_bin: str) -> Tuple[int, int, int]:
+    """Return a monotonic tmux release key from its argv-safe version probe."""
     try:
         result = subprocess.run(
             [tmux_bin, "-V"],
@@ -450,20 +565,21 @@ def tmux_version(tmux_bin: str) -> Tuple[int, int]:
         )
     output = result.stdout.strip()
     next_match = re.fullmatch(r"tmux[ \t]+next-(\d+)\.(\d+)", output)
-    release_match = re.fullmatch(r"tmux[ \t]+(\d+)\.(\d+)(?:[a-z]|-rc\d*)?", output)
+    release_match = re.fullmatch(r"tmux[ \t]+(\d+)\.(\d+)([a-z]|-rc\d*)?", output)
     match = next_match or release_match
     if match is None:
         fail("could not parse tmux version: {!r}".format(result.stdout.strip()))
-    version = (int(match.group(1)), int(match.group(2)))
-    if version == (2, 6) and (next_match is not None or "-rc" in output):
-        fail("tmux >= 2.6 final is required (found {})".format(output))
-    return version
+    suffix = "" if next_match is not None else (match.group(3) or "")
+    patch = -1 if next_match is not None or suffix.startswith("-rc") else 0
+    if len(suffix) == 1:
+        patch = ord(suffix) - ord("a") + 1
+    return int(match.group(1)), int(match.group(2)), patch
 
 
 def require_supported_tmux(tmux_bin: str) -> None:
     version = tmux_version(tmux_bin)
-    if version < (2, 6):
-        fail("tmux >= 2.6 is required (found {}.{})".format(*version))
+    if version < MINIMUM_TMUX_VERSION:
+        fail("tmux >= 3.1c is required")
 
 
 def fsync_parent(path: Path) -> None:
@@ -491,11 +607,13 @@ def atomic_write_bytes(
     fd, temporary = tempfile.mkstemp(
         prefix=".{}-".format(path.name), dir=str(path.parent)
     )
-    metadata = os.fstat(fd)
-    identity = (metadata.st_dev, metadata.st_ino)
     try:
+        metadata = os.fstat(fd)
+        identity = (metadata.st_dev, metadata.st_ino)
+        validate_descriptor_acl(fd, label)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            fd = -1
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -513,6 +631,8 @@ def atomic_write_bytes(
         fsync_parent(path)
         return identity
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         try:
             os.unlink(temporary)
         except FileNotFoundError:
@@ -544,6 +664,7 @@ def atomic_create_bytes(
     fd = os.open(str(path), flags, mode)
     identity = (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
     try:
+        validate_descriptor_acl(fd, label)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
@@ -1137,7 +1258,460 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def secure_dependency_digest(path: Path, label: str) -> str:
+def native_host_cpu_type() -> int:
+    machine = os.uname().machine.lower()
+    if machine in {"x86_64", "amd64"}:
+        return 0x01000007
+    if machine in {"arm64", "aarch64"}:
+        return 0x0100000C
+    fail("unsupported native Codex architecture: {}".format(machine))
+
+
+def native_host_elf_machine() -> int:
+    machine = os.uname().machine.lower()
+    if machine in {"x86_64", "amd64"}:
+        return 62
+    if machine in {"arm64", "aarch64"}:
+        return 183
+    fail("unsupported native Codex architecture: {}".format(machine))
+
+
+def _validate_native_region(offset: int, size: int, file_size: int) -> None:
+    if offset < 0 or size < 0 or offset > file_size or size > file_size - offset:
+        fail("native executable has an out-of-bounds region")
+
+
+def _pread_exact(descriptor: int, offset: int, size: int, file_size: int) -> bytes:
+    _validate_native_region(offset, size, file_size)
+    if size > MAX_NATIVE_TABLE_SIZE:
+        fail("native executable has an excessive table")
+    try:
+        result = os.pread(descriptor, size, offset)
+    except OSError as exc:
+        fail("cannot inspect native executable: {}".format(exc))
+    if len(result) != size:
+        fail("native executable is truncated")
+    return result
+
+
+def _unpack_native(format_string: str, data: bytes) -> Tuple[int, ...]:
+    try:
+        return cast(Tuple[int, ...], struct.unpack(format_string, data))
+    except struct.error as exc:
+        fail("malformed native executable header: {}".format(exc))
+
+
+def _validate_elf64_descriptor(descriptor: int, file_size: int) -> None:
+    if not NATIVE_HOST_PLATFORM.startswith("linux"):
+        fail("ELF executable is not compatible with this host")
+    header = _pread_exact(descriptor, 0, ELF64_HEADER_SIZE, file_size)
+    if header[:4] != b"\x7fELF":
+        fail("malformed ELF executable")
+    if header[4:7] != b"\x02\x01\x01":
+        fail("ELF executable must be 64-bit little-endian version 1")
+    (
+        executable_type,
+        machine,
+        version,
+        entry,
+        program_offset,
+        _section_offset,
+        _flags,
+        header_size,
+        program_entry_size,
+        program_count,
+        _section_entry_size,
+        _section_count,
+        _section_names,
+    ) = _unpack_native("<HHIQQQIHHHHHH", header[16:])
+    if executable_type not in {2, 3} or version != 1:
+        fail("ELF executable is not ET_EXEC or ET_DYN")
+    if machine != native_host_elf_machine():
+        fail("ELF executable architecture does not match this host")
+    if (
+        header_size != ELF64_HEADER_SIZE
+        or program_entry_size != ELF64_PROGRAM_HEADER_SIZE
+    ):
+        fail("ELF executable has an invalid header size")
+    if not 0 < program_count <= MAX_NATIVE_LOAD_COMMANDS:
+        fail("ELF executable has an invalid program-header count")
+    table_size = program_entry_size * program_count
+    if program_offset < header_size or table_size > MAX_NATIVE_TABLE_SIZE:
+        fail("ELF executable has an invalid program-header table")
+    program_headers = _pread_exact(descriptor, program_offset, table_size, file_size)
+    if entry == 0:
+        fail("ELF executable has no entry point")
+    entry_in_executable_segment = False
+    interpreter_count = 0
+    maximum_uint64 = (1 << 64) - 1
+    for index in range(program_count):
+        program_header = program_headers[
+            index * program_entry_size : (index + 1) * program_entry_size
+        ]
+        (
+            segment_type,
+            segment_flags,
+            segment_offset,
+            virtual_address,
+            _physical_address,
+            file_bytes,
+            memory_bytes,
+            alignment,
+        ) = _unpack_native("<IIQQQQQQ", program_header)
+        _validate_native_region(segment_offset, file_bytes, file_size)
+        if file_bytes > memory_bytes:
+            fail("ELF executable segment filesz exceeds memsz")
+        if (
+            virtual_address > maximum_uint64 - memory_bytes
+            or virtual_address > maximum_uint64 - file_bytes
+        ):
+            fail("ELF executable segment address overflows")
+        if alignment not in {0, 1}:
+            if alignment & (alignment - 1):
+                fail("ELF executable segment alignment is not a power of two")
+            if segment_offset % alignment != virtual_address % alignment:
+                fail("ELF executable segment alignment is inconsistent")
+        if segment_type == 3:
+            interpreter_count += 1
+            if interpreter_count > 1 or not 2 <= file_bytes <= 4096:
+                fail("ELF executable has an invalid PT_INTERP size or count")
+            interpreter = _pread_exact(
+                descriptor, segment_offset, file_bytes, file_size
+            )
+            interpreter_path = interpreter[:-1]
+            if (
+                interpreter[-1:] != b"\0"
+                or b"\0" in interpreter_path
+                or not interpreter_path.startswith(b"/")
+                or interpreter_path.endswith(b"/")
+                or any(
+                    component in {b"", b".", b".."}
+                    for component in interpreter_path.split(b"/")[1:]
+                )
+            ):
+                fail("ELF executable has an invalid PT_INTERP path")
+        if (
+            segment_type == 1
+            and segment_flags & 0x1
+            and virtual_address <= entry < virtual_address + file_bytes
+        ):
+            entry_in_executable_segment = True
+    if not entry_in_executable_segment:
+        fail("ELF entry point is not in a file-backed executable PT_LOAD segment")
+
+
+def _macho_byte_order(magic: bytes) -> Optional[str]:
+    if magic in {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}:
+        return ">" if magic.startswith(b"\xca") else "<"
+    if magic in {b"\xfe\xed\xfa\xcf", b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca"}:
+        return "<" if magic.startswith((b"\xbe", b"\xbf")) else ">"
+    return None
+
+
+def _validate_macho_string_command(
+    descriptor: int,
+    cursor: int,
+    command_size: int,
+    minimum_size: int,
+    slice_end: int,
+    byte_order: str,
+) -> None:
+    if command_size < minimum_size:
+        fail("Mach-O executable has a short string load command")
+    command = _pread_exact(descriptor, cursor, command_size, slice_end)
+    string_offset = _unpack_native(byte_order + "I", command[8:12])[0]
+    if string_offset < minimum_size or string_offset >= command_size:
+        fail("Mach-O executable has an invalid load-command string offset")
+    if b"\0" not in command[string_offset:]:
+        fail("Mach-O executable has an unterminated load-command string")
+
+
+def _validate_macho_linkedit_region(
+    descriptor: int,
+    cursor: int,
+    command_size: int,
+    slice_size: int,
+    slice_end: int,
+    byte_order: str,
+) -> None:
+    if command_size != 16:
+        fail("Mach-O executable has an invalid linkedit_data_command")
+    command = _pread_exact(descriptor, cursor, 16, slice_end)
+    _command, _size, data_offset, data_size = _unpack_native(
+        byte_order + "IIII", command
+    )
+    _validate_native_region(data_offset, data_size, slice_size)
+
+
+def _validate_macho_thin_descriptor(
+    descriptor: int,
+    offset: int,
+    size: int,
+    expected_cpu: Optional[int],
+    expected_cpu_subtype: Optional[int] = None,
+) -> int:
+    header = _pread_exact(descriptor, offset, MACHO64_HEADER_SIZE, size + offset)
+    byte_order = _macho_byte_order(header[:4])
+    if byte_order is None or header[:4] != b"\xcf\xfa\xed\xfe":
+        fail("malformed 64-bit Mach-O executable")
+    (
+        cpu_type,
+        cpu_subtype,
+        file_type,
+        command_count,
+        command_size,
+        _flags,
+        _reserved,
+    ) = _unpack_native(byte_order + "IIIIIII", header[4:])
+    if cpu_type not in {0x01000007, 0x0100000C}:
+        fail("Mach-O executable has an unsupported CPU type")
+    if expected_cpu is not None and cpu_type != expected_cpu:
+        fail("Mach-O executable architecture does not match its fat entry")
+    if expected_cpu_subtype is not None and (cpu_subtype & 0x00FFFFFF) != (
+        expected_cpu_subtype & 0x00FFFFFF
+    ):
+        fail("Mach-O executable CPU subtype does not match its fat entry")
+    if file_type != 2:
+        fail("Mach-O executable is not MH_EXECUTE")
+    if command_count > MAX_NATIVE_LOAD_COMMANDS or command_size > MAX_NATIVE_TABLE_SIZE:
+        fail("Mach-O executable has an excessive load-command table")
+    if command_count == 0 or command_size < command_count * 8:
+        fail("Mach-O executable has an invalid load-command table")
+    command_start = offset + MACHO64_HEADER_SIZE
+    if command_size > size - MACHO64_HEADER_SIZE:
+        fail("Mach-O executable has an out-of-bounds load-command table")
+    cursor = command_start
+    command_end = command_start + command_size
+    executable_segments: List[Tuple[int, int]] = []
+    entry_offsets: List[int] = []
+    macos_platform_commands = 0
+    for _ in range(command_count):
+        command = _pread_exact(descriptor, cursor, 8, offset + size)
+        command_type, current_size = _unpack_native(byte_order + "II", command)
+        if current_size < 8 or current_size % 8 or current_size > command_end - cursor:
+            fail("Mach-O executable has an invalid load command")
+        if command_type == 0x19:
+            if current_size < 72:
+                fail("Mach-O executable has a short LC_SEGMENT_64")
+            segment_command = _pread_exact(descriptor, cursor, 72, offset + size)
+            (
+                _segment_command,
+                _segment_size,
+                _segment_name,
+                _virtual_address,
+                virtual_size,
+                file_offset,
+                file_bytes,
+                _maximum_protection,
+                initial_protection,
+                section_count,
+                _segment_flags,
+            ) = struct.unpack(byte_order + "II16sQQQQiiII", segment_command)
+            if (
+                section_count > MAX_NATIVE_LOAD_COMMANDS
+                or current_size != 72 + section_count * 80
+                or file_bytes > virtual_size
+            ):
+                fail("Mach-O executable has an invalid LC_SEGMENT_64")
+            _validate_native_region(file_offset, file_bytes, size)
+            if initial_protection & 0x4 and file_bytes:
+                executable_segments.append((file_offset, file_offset + file_bytes))
+        elif command_type == 0x80000028:
+            if current_size != 24:
+                fail("Mach-O executable has an invalid LC_MAIN")
+            main_command = _pread_exact(descriptor, cursor, 24, offset + size)
+            _main_command, _main_size, entry_offset, _stack_size = _unpack_native(
+                byte_order + "IIQQ", main_command
+            )
+            entry_offsets.append(entry_offset)
+        elif command_type == 0x32:
+            if current_size < 24:
+                fail("Mach-O executable has a short LC_BUILD_VERSION")
+            build_command = _pread_exact(descriptor, cursor, 24, offset + size)
+            (
+                _build_command,
+                _build_size,
+                platform,
+                _minimum_os,
+                _sdk,
+                tool_count,
+            ) = _unpack_native(byte_order + "IIIIII", build_command)
+            if (
+                platform != 1
+                or tool_count > MAX_NATIVE_LOAD_COMMANDS
+                or current_size != 24 + tool_count * 8
+            ):
+                fail("Mach-O executable is not built for macOS")
+            macos_platform_commands += 1
+        elif command_type == 0x24:
+            if current_size != 16:
+                fail("Mach-O executable has an invalid LC_VERSION_MIN_MACOSX")
+            macos_platform_commands += 1
+        elif command_type in {0x25, 0x2F, 0x30}:
+            fail("Mach-O executable targets a non-macOS Apple platform")
+        elif command_type in {
+            0x0C,
+            0x0D,
+            0x80000018,
+            0x8000001F,
+            0x20,
+            0x80000023,
+        }:
+            _validate_macho_string_command(
+                descriptor,
+                cursor,
+                current_size,
+                24,
+                offset + size,
+                byte_order,
+            )
+        elif command_type in {0x0E, 0x8000001C}:
+            _validate_macho_string_command(
+                descriptor,
+                cursor,
+                current_size,
+                12,
+                offset + size,
+                byte_order,
+            )
+        elif command_type == 0x02:
+            if current_size != 24:
+                fail("Mach-O executable has an invalid LC_SYMTAB")
+            symtab = _pread_exact(descriptor, cursor, 24, offset + size)
+            _command, _size, symbol_offset, symbol_count, string_offset, string_size = (
+                _unpack_native(byte_order + "IIIIII", symtab)
+            )
+            _validate_native_region(symbol_offset, symbol_count * 16, size)
+            _validate_native_region(string_offset, string_size, size)
+        elif command_type == 0x0B:
+            if current_size != 80:
+                fail("Mach-O executable has an invalid LC_DYSYMTAB")
+        elif command_type == 0x80000022:
+            if current_size != 48:
+                fail("Mach-O executable has an invalid LC_DYLD_INFO_ONLY")
+            dyld_info = _pread_exact(descriptor, cursor, 48, offset + size)
+            values = _unpack_native(byte_order + "IIIIIIIIIIII", dyld_info)
+            for data_offset, data_size in zip(values[2::2], values[3::2]):
+                _validate_native_region(data_offset, data_size, size)
+        elif command_type in {
+            0x1D,
+            0x1E,
+            0x26,
+            0x29,
+            0x2B,
+            0x2E,
+            0x80000033,
+            0x80000034,
+        }:
+            _validate_macho_linkedit_region(
+                descriptor,
+                cursor,
+                current_size,
+                size,
+                offset + size,
+                byte_order,
+            )
+        elif command_type == 0x1B and current_size != 24:
+            fail("Mach-O executable has an invalid LC_UUID")
+        elif command_type == 0x2A and current_size != 16:
+            fail("Mach-O executable has an invalid LC_SOURCE_VERSION")
+        elif command_type & 0x80000000:
+            fail("Mach-O executable has an unrecognized required load command")
+        cursor += current_size
+    if cursor != command_end:
+        fail("Mach-O executable has trailing load-command bytes")
+    if not executable_segments:
+        fail("Mach-O executable has no file-backed executable segment")
+    if len(entry_offsets) != 1 or not any(
+        segment_start <= entry_offsets[0] < segment_end
+        for segment_start, segment_end in executable_segments
+    ):
+        fail("Mach-O LC_MAIN entry is not in an executable segment")
+    if macos_platform_commands != 1:
+        fail("Mach-O executable must contain one macOS platform load command")
+    return cpu_type
+
+
+def _validate_macho_descriptor(descriptor: int, file_size: int) -> None:
+    if NATIVE_HOST_PLATFORM != "darwin":
+        fail("Mach-O executable is not compatible with this host")
+    magic = _pread_exact(descriptor, 0, 4, file_size)
+    if magic in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"}:
+        cpu_type = _validate_macho_thin_descriptor(descriptor, 0, file_size, None)
+        if cpu_type != native_host_cpu_type():
+            fail("Mach-O executable architecture does not match this host")
+        return
+    byte_order = _macho_byte_order(magic)
+    if byte_order is None:
+        fail("malformed Mach-O executable")
+    is_64 = magic in {b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
+    header = _pread_exact(descriptor, 0, 8, file_size)
+    architecture_count = _unpack_native(byte_order + "I", header[4:])[0]
+    if not 0 < architecture_count <= MAX_NATIVE_FAT_ARCHITECTURES:
+        fail("Mach-O executable has an invalid fat architecture count")
+    entry_size = 32 if is_64 else 20
+    table_size = architecture_count * entry_size
+    table_end = 8 + table_size
+    table = _pread_exact(descriptor, 8, table_size, file_size)
+    intervals: List[Tuple[int, int]] = []
+    host_slices: List[Tuple[int, int, int, int]] = []
+    for index in range(architecture_count):
+        entry = table[index * entry_size : (index + 1) * entry_size]
+        if is_64:
+            cpu_type, subtype, offset, size, alignment, _reserved = _unpack_native(
+                byte_order + "IIQQII", entry
+            )
+        else:
+            cpu_type, subtype, offset, size, alignment = _unpack_native(
+                byte_order + "IIIII", entry
+            )
+        if alignment > 30 or offset < table_end or size < MACHO64_HEADER_SIZE:
+            fail("Mach-O executable has an invalid fat slice")
+        if offset % (1 << alignment):
+            fail("Mach-O executable fat slice is misaligned")
+        _validate_native_region(offset, size, file_size)
+        intervals.append((offset, offset + size))
+        if cpu_type == native_host_cpu_type():
+            host_slices.append((offset, size, cpu_type, subtype))
+    for previous, current in zip(sorted(intervals), sorted(intervals)[1:]):
+        if previous[1] > current[0]:
+            fail("Mach-O executable has overlapping fat slices")
+    if not host_slices or len(host_slices) > MAX_NATIVE_HOST_SLICES:
+        fail("Mach-O executable has an invalid host-slice count")
+    for offset, size, cpu_type, cpu_subtype in host_slices:
+        _validate_macho_thin_descriptor(descriptor, offset, size, cpu_type, cpu_subtype)
+
+
+def validate_native_descriptor(descriptor: int, file_size: int) -> bool:
+    """Validate one supported native executable through an already-open FD.
+
+    False means only that the file has no recognized native magic; recognized
+    but malformed or host-incompatible binaries fail closed.
+    """
+    magic = _pread_exact(descriptor, 0, min(4, file_size), file_size)
+    if magic == b"\x7fELF":
+        _validate_elf64_descriptor(descriptor, file_size)
+        return True
+    if magic in {
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
+    }:
+        _validate_macho_descriptor(descriptor, file_size)
+        return True
+    return False
+
+
+def secure_dependency_digest(
+    path: Path,
+    label: str,
+    *,
+    require_native: bool = False,
+    expected_identity: Optional[Tuple[int, int]] = None,
+) -> str:
     """Hash an executable by descriptor without following a replacement link."""
     if validated_executable_path(path, label) != path:
         fail("{} path changed before hashing".format(label))
@@ -1150,6 +1724,16 @@ def secure_dependency_digest(path: Path, label: str) -> str:
         fail("cannot hash {}: {}".format(label, exc))
     try:
         before = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        if (
+            expected_identity is not None
+            and (
+                before.st_dev,
+                before.st_ino,
+            )
+            != expected_identity
+        ):
+            fail("{} changed before hashing: {}".format(label, path))
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_uid not in (os.getuid(), 0)
@@ -1157,6 +1741,10 @@ def secure_dependency_digest(path: Path, label: str) -> str:
             or not before.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         ):
             fail("{} is not a trusted executable file: {}".format(label, path))
+        if require_native and not validate_native_descriptor(
+            descriptor, before.st_size
+        ):
+            fail("{} is not a native executable: {}".format(label, path))
         digest = hashlib.sha256()
         while True:
             chunk = os.read(descriptor, 1024 * 1024)
@@ -1215,6 +1803,140 @@ def secure_dependency_digest(path: Path, label: str) -> str:
     return result
 
 
+def codex_host_triple() -> Tuple[str, str]:
+    """Return the package suffix and vendor triple supported on this host."""
+    machine = os.uname().machine.lower()
+    if NATIVE_HOST_PLATFORM == "darwin":
+        if machine in {"arm64", "aarch64"}:
+            return "darwin-arm64", "aarch64-apple-darwin"
+        if machine in {"x86_64", "amd64"}:
+            return "darwin-x64", "x86_64-apple-darwin"
+    elif NATIVE_HOST_PLATFORM.startswith("linux"):
+        if machine in {"arm64", "aarch64"}:
+            return "linux-arm64", "aarch64-unknown-linux-musl"
+        if machine in {"x86_64", "amd64"}:
+            return "linux-x64", "x86_64-unknown-linux-musl"
+    fail(
+        "unsupported host for the official Codex native runtime: {} {}".format(
+            NATIVE_HOST_PLATFORM, machine
+        )
+    )
+
+
+def is_native_executable(path: Path, label: str) -> bool:
+    """Validate a native executable through a no-follow descriptor."""
+    path = validated_executable_path(path, label)
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("secure native executable validation is unavailable")
+    try:
+        descriptor = os.open(
+            str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        )
+    except OSError as exc:
+        fail("cannot inspect {}: {}".format(label, exc))
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid not in (os.getuid(), 0)
+            or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not metadata.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ):
+            fail("{} is not a trusted executable file: {}".format(label, path))
+        return validate_native_descriptor(descriptor, metadata.st_size)
+    finally:
+        os.close(descriptor)
+
+
+def _official_codex_wrapper_root(path: Path) -> Optional[Path]:
+    """Return an official package root only for its canonical npm wrapper."""
+    if path.name != "codex.js" or path.parent.name != "bin":
+        return None
+    root = path.parent.parent
+    package_json = root / "package.json"
+    try:
+        package = json.loads(package_json.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(package, dict)
+        or package.get("name") != "@openai/codex"
+        or not isinstance(package.get("bin"), dict)
+        or package["bin"].get("codex") != "bin/codex.js"
+    ):
+        return None
+    return root
+
+
+def codex_package_manager_marker(package_root: Path) -> str:
+    """Return the one package-manager marker canonical for an npm-style root."""
+    parts = package_root.parts
+    if ".pnpm" in parts:
+        return "CODEX_MANAGED_BY_PNPM"
+    for index in range(len(parts) - 2):
+        if parts[index : index + 3] == (".bun", "install", "global"):
+            return "CODEX_MANAGED_BY_BUN"
+    return "CODEX_MANAGED_BY_NPM"
+
+
+def resolve_codex_native_runtime(
+    entrypoint: str,
+) -> Tuple[str, Optional[Path], Tuple[int, int]]:
+    """Resolve the one accepted native Codex runtime without running a wrapper."""
+    path = validated_executable_path(Path(entrypoint), "codex executable")
+    if is_native_executable(path, "codex executable"):
+        return str(path), None, file_identity(path)
+
+    root = _official_codex_wrapper_root(path)
+    if root is None:
+        fail(
+            "--codex-bin must be a native Mach-O/ELF executable or the official "
+            "@openai/codex bin/codex.js wrapper"
+        )
+    package_suffix, triple = codex_host_triple()
+    optional_roots = (
+        root.parent / "codex-{}".format(package_suffix),
+        root / "node_modules" / "@openai" / "codex-{}".format(package_suffix),
+    )
+    candidates: List[Path] = []
+    seen: set[Path] = set()
+    for optional_root in optional_roots:
+        try:
+            resolved_root = optional_root.resolve(strict=True)
+        except OSError:
+            continue
+        candidate = resolved_root / "vendor" / triple / "bin" / "codex"
+        if candidate.exists():
+            resolved_candidate = validated_executable_path(
+                candidate, "official Codex native runtime"
+            )
+            if resolved_candidate not in seen:
+                seen.add(resolved_candidate)
+                candidates.append(resolved_candidate)
+    if len(candidates) > 1:
+        fail(
+            "official @openai/codex wrapper resolved multiple optional native "
+            "vendor/{}/bin/codex runtimes".format(triple)
+        )
+    if candidates:
+        native = candidates[0]
+    else:
+        fallback = root / "vendor" / triple / "bin" / "codex"
+        if not fallback.exists():
+            fail(
+                "official @openai/codex wrapper must resolve a native "
+                "vendor/{}/bin/codex runtime".format(triple)
+            )
+        native = validated_executable_path(fallback, "official Codex native runtime")
+    if not is_native_executable(native, "official Codex native runtime"):
+        fail(
+            "official Codex runtime is not a native Mach-O or ELF executable: {}".format(
+                native
+            )
+        )
+    return str(native), root, file_identity(native)
+
+
 def skill_copy_ignored(relative: Path) -> bool:
     return "__pycache__" in relative.parts or relative.name.endswith(".pyc")
 
@@ -1254,6 +1976,7 @@ def _collect_tree_entries(
             )
             try:
                 opened = os.fstat(child_fd)
+                validate_descriptor_acl(child_fd, label)
                 if not stat.S_ISDIR(opened.st_mode) or (
                     opened.st_dev,
                     opened.st_ino,
@@ -1283,6 +2006,7 @@ def _collect_tree_entries(
             )
             try:
                 opened = os.fstat(child_fd)
+                validate_descriptor_acl(child_fd, label)
                 if not stat.S_ISREG(opened.st_mode) or (
                     opened.st_dev,
                     opened.st_ino,
@@ -1318,6 +2042,7 @@ def _tree_records(
         fail("safe tree inspection is unavailable on this platform")
     root_fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        validate_descriptor_acl(root_fd, label)
         if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
             fail("{} is not a directory: {}".format(label, path))
         records: List[Tuple[str, bytes, int, bytes]] = []
@@ -1431,6 +2156,7 @@ def _copy_skill_directory(
             child_source_fd = os.open(entry.name, source_flags, dir_fd=source_fd)
             try:
                 opened = os.fstat(child_source_fd)
+                validate_descriptor_acl(child_source_fd, "skill source")
                 if not stat.S_ISDIR(opened.st_mode) or (
                     opened.st_dev,
                     opened.st_ino,
@@ -1442,6 +2168,7 @@ def _copy_skill_directory(
                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                     dir_fd=destination_fd,
                 )
+                validate_descriptor_acl(child_destination_fd, "skill destination")
                 try:
                     os.fchmod(child_destination_fd, mode)
                     _copy_skill_directory(
@@ -1460,6 +2187,7 @@ def _copy_skill_directory(
             )
             try:
                 opened = os.fstat(source_file_fd)
+                validate_descriptor_acl(source_file_fd, "skill source")
                 if not stat.S_ISREG(opened.st_mode) or (
                     opened.st_dev,
                     opened.st_ino,
@@ -1471,6 +2199,7 @@ def _copy_skill_directory(
                     mode,
                     dir_fd=destination_fd,
                 )
+                validate_descriptor_acl(destination_file_fd, "skill destination")
                 try:
                     os.fchmod(destination_file_fd, mode)
                     while True:
@@ -1519,6 +2248,7 @@ def copy_skill_tree(
     source_fd = os.open(str(source_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         source_metadata = os.fstat(source_fd)
+        validate_descriptor_acl(source_fd, "skill source")
         if (source_metadata.st_dev, source_metadata.st_ino) != expected_source_state[0]:
             fail("skill source changed after preflight; retry")
         destination.mkdir()
@@ -1528,6 +2258,7 @@ def copy_skill_tree(
         )
         try:
             opened_destination = os.fstat(destination_fd)
+            validate_descriptor_acl(destination_fd, "skill destination")
             if (
                 opened_destination.st_dev,
                 opened_destination.st_ino,
@@ -2083,7 +2814,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         Path(sys.executable), "running Python interpreter"
     )
     python_bin = str(python_path)
-    codex_bin = executable(args.codex_bin, "codex")
+    # Preserve this original entrypoint solely while authenticating an exact
+    # v1 image.  New artifacts must never retain a script/wrapper runtime.
+    original_codex_bin = executable(args.codex_bin, "codex")
     tmux_bin = executable(args.tmux_bin, "tmux")
     require_supported_tmux(tmux_bin)
     config_dir = lexical_path(args.config_dir or default_config_dir(), "--config-dir")
@@ -2253,7 +2986,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 rc_path,
                 bin_dir,
                 codex_home,
-                codex_bin,
+                original_codex_bin,
                 args.install_skill,
             )
             if not v1_artifacts_proven:
@@ -2320,7 +3053,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             )
         if any(
-            paths_same(Path(codex_bin), managed_path)
+            paths_same(Path(original_codex_bin), managed_path)
             for managed_path in (
                 shim_path,
                 data_path,
@@ -2331,6 +3064,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fail(
                 "--codex-bin must point to the official Codex executable, not this manager"
             )
+
+        codex_bin, codex_package_root, codex_native_identity = (
+            resolve_codex_native_runtime(original_codex_bin)
+        )
 
         targets: Tuple[Tuple[Path, str, str], ...] = (
             (data_path, scoped_marker(MANAGER_MARKER, manager_id), "manager data"),
@@ -2403,7 +3140,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
 
         manager = manager_payload(source_text, manager_id)
-        shim = '#!/bin/sh\n{}\nexec {} {} --config {} "$@"\n'.format(
+        shim = '#!/bin/sh\n{}\nexec {} -I {} --config {} "$@"\n'.format(
             scoped_marker(SHIM_MARKER, manager_id),
             shell_quote(python_bin),
             shell_quote(str(data_path)),
@@ -2413,8 +3150,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "#!/bin/sh",
             scoped_marker(LAUNCHER_MARKER, manager_id),
             "export CODEX_HOME={}".format(shell_quote(str(codex_home))),
-            'exec {} "$@"'.format(shell_quote(codex_bin)),
         ]
+        # A wrapper may have set one or more management hints.  The pinned
+        # native runtime must inherit none of them.  npm installs receive only
+        # the canonical package-root hint and one explicit npm marker.
+        launcher_lines.extend(
+            [
+                "unset CODEX_MANAGED_PACKAGE_ROOT",
+                "unset CODEX_MANAGED_BY_NPM CODEX_MANAGED_BY_PNPM CODEX_MANAGED_BY_BUN",
+            ]
+        )
+        if codex_package_root is not None:
+            codex_package_marker = codex_package_manager_marker(codex_package_root)
+            launcher_lines.extend(
+                [
+                    "export CODEX_MANAGED_PACKAGE_ROOT={}".format(
+                        shell_quote(str(codex_package_root))
+                    ),
+                    "export {}=1".format(codex_package_marker),
+                ]
+            )
+        launcher_lines.append('exec {} "$@"'.format(shell_quote(codex_bin)))
         internal_launcher = "\n".join(launcher_lines) + "\n"
         artifact_hashes: Dict[str, str] = {
             "manager": content_digest(manager),
@@ -2429,7 +3185,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ),
             "tmux_binary": secure_dependency_digest(Path(tmux_bin), "tmux executable"),
             "codex_binary": secure_dependency_digest(
-                Path(codex_bin), "codex executable"
+                Path(codex_bin),
+                "codex executable",
+                require_native=True,
+                expected_identity=codex_native_identity,
             ),
             "codex_launcher": artifact_hashes["internal_launcher"],
         }

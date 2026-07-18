@@ -19,12 +19,14 @@ All notable changes to this project will be documented in this file.
 
 - Made `list`, targeted status, and `doctor` registry-read-only, including shared locking of an existing validated registry without creating one.
 - Pinned and preflighted the real Codex binary and account home recorded by the installer.
-- Raised the supported Python baseline to 3.11 while retaining tmux 2.6+ compatibility; runtime SHA-256 pins now cover Python, tmux, Codex, and the launcher and are re-pinned after reviewed upgrades.
+- Raised the supported baselines to Python 3.11 and tmux 3.1c, excluding tmux releases affected by CVE-2020-27347; runtime SHA-256 pins now cover Python, tmux, Codex, and the launcher and are re-pinned after reviewed upgrades.
 - Preserved legacy `list --json` as live-only while allowing schema-v1 inventory to include validated closed records.
 - Documented immutable-release installation, multi-account launcher selection, dependency re-pinning, canonical workspace checks, explicit Codex-argument allowlisting, and logical-name rules for third-party callers.
 
 ### Security
 
+- Pin and directly launch the selected host-compatible native Codex runtime. The installer statically resolves only the recognized official `@openai/codex` npm wrapper to its optional-package runtime or bundled fallback and refuses arbitrary wrapper chains.
+- Run bootstrap, newly generated schema-v2 shim, internal launch-gate child, and uninstaller manager Python processes with `-I` to ignore `PYTHONPATH`-supplied startup customization while preserving immutable legacy-v1 shim recognition.
 - Revalidated manager ownership and complete tmux server/session identity at final attach, stop, and launch boundaries, including a session-scoped guard that fails closed on a same-name global environment entry.
 - Hardened registry and gate access against symlinks, traversal, replacement races, unsafe ownership/modes, link-count changes, stale configuration identity, and registry/gate lock inversion.
 - Serialized launch admission against install and uninstall, with fail-fast hook behavior, a two-pass gate preflight, and stop-record finalization that keeps tmux kills outside the live registry lock.

@@ -8,10 +8,10 @@ The default installation leaves the official `codex` command unchanged.
 
 ## Requirements
 
-- macOS or Linux
+- macOS or Linux on x86_64 or arm64
 - Python 3.11 or later
-- [tmux](https://github.com/tmux/tmux/wiki) 2.6 or later
-- A standalone Codex CLI installation available as `codex` with `-C`/`--cd` support
+- [tmux](https://github.com/tmux/tmux/wiki) 3.1c or later
+- A native Codex CLI runtime available as `codex` with `-C`/`--cd` support. The installer also recognizes only the official `@openai/codex` npm `bin/codex.js` wrapper and statically resolves its optional-package native runtime or bundled fallback; arbitrary scripts and wrappers are refused.
 
 ## Install
 
@@ -102,7 +102,7 @@ If you deliberately want `codex` to open managed tmux sessions, opt in:
 ./install.sh --alias-codex
 ```
 
-This adds a managed shell alias named `codex` and provides `codex-cli` as the launcher for the original Codex executable. If your shell startup file already defines `codex`, the installer refuses to alter it unless you pass `--force-alias`.
+This adds a managed shell alias named `codex` and provides `codex-cli` as the launcher for the resolved native Codex runtime. If your shell startup file already defines `codex`, the installer refuses to alter it unless you pass `--force-alias`.
 
 The optional alias writes POSIX-compatible startup syntax intended for Bash or Zsh. With Fish or another non-POSIX shell, leave the alias disabled and invoke `codex-tmux` directly.
 
@@ -166,13 +166,13 @@ Run `codex-tmux help` for the built-in usage reference, including machine-readab
 
 ## Multiple installation scopes
 
-The installer accepts `--codex-home` and `--codex-bin`; its dedicated launcher pins the supplied `CODEX_HOME`, Codex executable, configuration, and scope for managed sessions whether or not the optional alias is enabled. Use distinct `--bin-dir`, `--config-dir`, and, when sessions share a tmux server, `--session-prefix` values. Invoke the intended exact `<bin-dir>/codex-tmux` path; changing `CODEX_HOME` immediately before a generic PATH lookup does not override the pinned launcher.
+The installer accepts `--codex-home` and `--codex-bin`; its dedicated launcher pins the supplied `CODEX_HOME`, resolved native Codex executable, configuration, and scope for managed sessions whether or not the optional alias is enabled. It accepts a host-compatible native Mach-O/ELF executable directly, or only the official `@openai/codex` npm `bin/codex.js` wrapper with its expected optional-package native runtime or bundled fallback. It never launches an arbitrary shebang or JavaScript wrapper chain. A Codex process running under Rosetta must use a runtime compatible with that process architecture; the installer does not translate binaries. Use distinct `--bin-dir`, `--config-dir`, and, when sessions share a tmux server, `--session-prefix` values. Invoke the intended exact `<bin-dir>/codex-tmux` path; changing `CODEX_HOME` immediately before a generic PATH lookup does not override the pinned launcher.
 
 ### Dependency upgrades
 
-The installer records SHA-256 pins for the running Python interpreter, tmux, the standalone Codex CLI, and the launcher; the runtime verifies them before manager work and detects drift. A Homebrew, pyenv, npm, Python, tmux, Codex, or launcher upgrade can legitimately change a pin. If `doctor` reports drift, a missing executable, or an invalid pinned Codex home, use a fresh reviewed release checkout and rerun the same configuration scope with `--dry-run` first to re-pin the current paths.
+The installer records SHA-256 pins for the running Python interpreter, tmux, the actual native Codex runtime, and the launcher; the runtime verifies them before manager work and detects drift. A Homebrew, pyenv, npm, Python, tmux, Codex, or launcher upgrade can legitimately change a pin. If `doctor` reports drift, a missing executable, or an invalid pinned Codex home, use a fresh reviewed release checkout and rerun the same configuration scope with `--dry-run` first to resolve and re-pin the current native runtime. Existing pre-v0.2 installs need an update before receiving this native-runtime pinning behavior.
 
-The Python interpreter is part of the trusted computing base before its self-check can run. These hashes reduce cooperative TOCTOU and PATH-substitution risk; they are not a security boundary against the same operating-system user or a privileged user. Use private, non-group-writable installation prefixes when group writers are not trusted.
+The Python interpreter is part of the trusted computing base before its self-check can run. The bootstrap installer, generated manager shim, tmux launch-gate child, and uninstaller manager subprocess invoke Python with `-I`, so `PYTHONPATH` and a `sitecustomize` module supplied through it cannot affect those production hops. These hashes reduce cooperative TOCTOU and PATH-substitution risk; they are not a security boundary against the same operating-system user or a privileged user. Use private, non-group-writable installation prefixes when group writers are not trusted.
 
 ### Upgrade, migration, and rollback
 
@@ -195,9 +195,9 @@ The optional `integration_adapter.py` is a stdlib **local start** reference, not
 Run the bundled uninstaller directly:
 
 ```sh
-python3 skills/setup-codex-tmux-sessions/scripts/uninstall.py \
+python3 -I skills/setup-codex-tmux-sessions/scripts/uninstall.py \
   --dry-run
-python3 skills/setup-codex-tmux-sessions/scripts/uninstall.py
+python3 -I skills/setup-codex-tmux-sessions/scripts/uninstall.py
 ```
 
 Uninstall derives installed paths and the registry scope from the ownership manifest; optional path arguments are consistency checks and must match it. It removes the installer config, managed executables, copied skill, shell block, and the one validated private registry only when their stored digests and scoped ownership markers still match. It preserves active and foreign tmux sessions, Codex credentials, and Codex transcripts by default. `--stop-sessions` is an explicit opt-in; run with `--dry-run` first to review all effects. If an explicitly requested session shutdown fails, uninstall aborts and keeps the manager available for recovery.

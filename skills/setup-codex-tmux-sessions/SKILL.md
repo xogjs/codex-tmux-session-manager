@@ -11,13 +11,13 @@ Provide persistent named Codex CLI sessions while preserving the official `codex
 
 1. Identify the shell, operating system, Python version, `tmux` path/version, standalone `codex` path, `CODEX_HOME`, current directory, and whether already inside tmux.
 2. Resolve the repository or skill directory before invoking scripts. Do not assume a username, Homebrew prefix, project path, or ChatGPT app location.
-3. Run `python3 scripts/install.py --help` and select only supported options.
+3. Run `python3 -I scripts/install.py --help` and select only supported options.
 4. Never read, print, copy, or delete Codex credentials, login state, transcripts, or unrelated tmux sessions.
 
 ## Install or update
 
-1. Require Python 3.11 or later, tmux 2.6 or later, and a standalone Codex CLI executable. Treat Codex `-C` and `resume` support as an assumed compatibility requirement; do not execute or probe it during install or diagnosis because doing so can have side effects.
-2. Preview the exact operation with `python3 scripts/install.py --dry-run` plus any requested options.
+1. Require Python 3.11 or later, tmux 3.1c or later, and a host-compatible native Codex CLI executable. Older upstream tmux releases are outside the supported range because of CVE-2020-27347. The installer accepts the official `@openai/codex` npm `bin/codex.js` wrapper only to statically resolve its optional-package native runtime or bundled fallback; it refuses arbitrary scripts and wrappers without executing them. Treat Codex `-C` and `resume` support as an assumed compatibility requirement; do not execute or probe it during install or diagnosis because doing so can have side effects.
+2. Preview the exact operation with `python3 -I scripts/install.py --dry-run` plus any requested options.
 3. Explain the target command, config path, binary directory, and any shell-file change.
 4. Run the installer only after the user has authorized installation. Shell modification is opt-in through `--alias-codex`; never select `--force`, `--force-alias`, or overwrite an existing command unless the user explicitly approves that conflict.
 5. Verify with `codex-tmux doctor` and `codex-tmux list`. Do not create a live session unless requested; a safe detached smoke test may use `codex-tmux start NAME DIR`, followed by an explicitly authorized `codex-tmux stop NAME`.
@@ -26,7 +26,7 @@ On an existing schema-v2 installation, treat its ownership manifest as authorita
 
 Keep at most one active optional `codex` alias in a shell startup file. Separate installation scopes must use distinct config and binary directories, distinct session prefixes on a shared tmux server, and distinct shell startup files if aliases are enabled.
 
-The installed launcher pins the selected `CODEX_HOME`, Codex executable, manager config, and session scope. Runtime SHA-256 pins cover the Python interpreter, tmux, Codex executable, and launcher and detect drift before manager work. For multiple scopes, resolve and invoke the intended exact `<bin-dir>/codex-tmux` path; do not try to switch an existing launcher by setting `CODEX_HOME` immediately before it. After a Python, tmux, Codex CLI, launcher, Homebrew, pyenv, or npm upgrade changes a pinned executable, use a fresh reviewed release and rerun the same scope with `--dry-run` before re-pinning current executable paths. Python is TCB before its self-check, and these hashes are cooperative TOCTOU reduction rather than same-user or privileged-user isolation; use private, non-group-writable prefixes when group writers are untrusted.
+The installed launcher pins the selected `CODEX_HOME`, actual native Codex runtime, manager config, and session scope. Runtime SHA-256 pins cover the Python interpreter, tmux, native runtime, and launcher and detect drift before manager work. For multiple scopes, resolve and invoke the intended exact `<bin-dir>/codex-tmux` path; do not try to switch an existing launcher by setting `CODEX_HOME` immediately before it. After a Python, tmux, Codex CLI, launcher, Homebrew, pyenv, or npm upgrade changes a pinned executable, use a fresh reviewed release and rerun the same scope with `--dry-run` before resolving and re-pinning the native runtime. Existing pre-v0.2 installs need an update for this behavior. The bootstrap installer, generated manager shim, tmux launch-gate child, and uninstaller manager subprocess invoke Python with `-I`, so `PYTHONPATH` and a `sitecustomize` module supplied through it cannot affect those production hops. Python is TCB before its self-check, and these hashes are cooperative TOCTOU reduction rather than same-user or privileged-user isolation; use private, non-group-writable prefixes when group writers are untrusted.
 
 The optional alias emits POSIX shell syntax for Bash or Zsh startup files. For Fish or another non-POSIX shell, leave it disabled and use the dedicated `codex-tmux` command.
 
@@ -76,7 +76,7 @@ Run `codex-tmux doctor`, inspect the configured executable paths including `code
 
 ## Uninstall
 
-1. Preview with `python3 scripts/uninstall.py --dry-run`. The stored ownership manifest selects installed paths; any supplied custom path options are consistency checks and must match it.
+1. Preview with `python3 -I scripts/uninstall.py --dry-run`. The stored ownership manifest selects installed paths; any supplied custom path options are consistency checks and must match it.
 2. Explain what will be removed and preserved.
 3. Explain that uninstall removes its ownership manifest, managed executables, installer-owned copied skill, and the one validated private registry, while preserving active and foreign sessions unless their explicit shutdown option is requested.
 4. Never remove tmux, the official Codex CLI, an entire `CODEX_HOME`, or unrelated shell configuration.
