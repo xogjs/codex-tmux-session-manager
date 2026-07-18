@@ -1,20 +1,28 @@
 [tool.ruff]
-target-version = "py39"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.11"
 strict = true
-files = ["skills/setup-codex-tmux-sessions/scripts"]
+files = [
+    "integration_adapter.py",
+    "skills/setup-codex-tmux-sessions/scripts",
+]
+explicit_package_bases = true
 warn_unused_configs = true
 
 [tool.coverage.run]
 branch = true
 patch = ["subprocess"]
 parallel = true
-source = ["skills/setup-codex-tmux-sessions/scripts"]
+source = [
+    "integration_adapter",
+    "bundled_integration_adapter",
+    "skills/setup-codex-tmux-sessions/scripts",
+]
 
 [tool.coverage.report]
 fail_under = 72

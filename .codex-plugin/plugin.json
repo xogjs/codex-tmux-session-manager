@@ -1,0 +1,35 @@
+{
+  "name": "codex-tmux-session-manager",
+  "version": "0.2.0",
+  "description": "Install and safely manage persistent named Codex CLI sessions with tmux.",
+  "author": {
+    "name": "Tony Kim",
+    "url": "https://github.com/xogjs"
+  },
+  "homepage": "https://github.com/xogjs/codex-tmux-session-manager",
+  "repository": "https://github.com/xogjs/codex-tmux-session-manager",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "tmux",
+    "sessions",
+    "developer-tools"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "codex-tmux",
+    "shortDescription": "Persistent named Codex CLI sessions with tmux",
+    "longDescription": "Install, diagnose, and safely operate persistent named Codex CLI sessions backed by tmux.",
+    "developerName": "Tony Kim",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/xogjs/codex-tmux-session-manager",
+    "defaultPrompt": [
+      "Use codex-tmux to set up persistent named Codex CLI sessions.",
+      "Diagnose my managed codex-tmux sessions safely."
+    ]
+  }
+}

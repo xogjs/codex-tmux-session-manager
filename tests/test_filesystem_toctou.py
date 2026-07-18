@@ -24,6 +24,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 SCRIPTS = REPOSITORY / "skills" / "setup-codex-tmux-sessions" / "scripts"
 INSTALL = SCRIPTS / "install.py"
 UNINSTALL = SCRIPTS / "uninstall.py"
+MANAGER = SCRIPTS / "codex_tmux.py"
 
 
 def load_module(name: str, source: Path) -> Any:
@@ -56,6 +57,7 @@ class FilesystemTOCTOUTests(unittest.TestCase):
         self._write_executable(self.fake_tmux, "#!/bin/sh\nprintf 'tmux 3.4\\n'\n")
         self.installer = load_module("toctou_installer", INSTALL)
         self.uninstaller = load_module("toctou_uninstaller", UNINSTALL)
+        self.manager = load_module("toctou_manager", MANAGER)
         self.environment = {
             "HOME": str(self.home),
             "CODEX_HOME": str(self.codex_home),
@@ -65,6 +67,7 @@ class FilesystemTOCTOUTests(unittest.TestCase):
     def tearDown(self) -> None:
         sys.modules.pop("toctou_installer", None)
         sys.modules.pop("toctou_uninstaller", None)
+        sys.modules.pop("toctou_manager", None)
         self.temporary_directory.cleanup()
 
     @staticmethod
@@ -115,6 +118,86 @@ class FilesystemTOCTOUTests(unittest.TestCase):
             self.config_dir / "codex_launcher.sh",
             self.bin_dir / "codex-tmux",
         )
+
+    def test_dependency_digests_reject_replacement_and_chmod_during_read(
+        self,
+    ) -> None:
+        digest_functions = (
+            ("installer", self.installer.secure_dependency_digest),
+            ("runtime", self.manager.secure_file_digest),
+            ("uninstaller", self.uninstaller.secure_dependency_digest),
+        )
+        original_read = os.read
+        for label, digest_function in digest_functions:
+            with self.subTest(component=label, race="replace"):
+                executable = self.root / "{}-replace-executable".format(label)
+                self._write_executable(executable, "#!/bin/sh\nexit 0\n")
+                replacement = executable.with_name(executable.name + "-replacement")
+                replaced = False
+
+                def replace_after_read(descriptor: int, size: int) -> bytes:
+                    nonlocal replaced
+                    data = original_read(descriptor, size)
+                    if not replaced:
+                        replaced = True
+                        self._write_executable(replacement, "#!/bin/sh\nexit 9\n")
+                        os.replace(replacement, executable)
+                    return data
+
+                with (
+                    mock.patch.object(
+                        self.installer.os, "read", side_effect=replace_after_read
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "changed"),
+                ):
+                    digest_function(executable, label)
+
+            with self.subTest(component=label, race="chmod"):
+                executable = self.root / "{}-chmod-executable".format(label)
+                self._write_executable(executable, "#!/bin/sh\nexit 0\n")
+                original_mode = stat.S_IMODE(executable.stat().st_mode)
+                changed = False
+
+                def chmod_after_read(descriptor: int, size: int) -> bytes:
+                    nonlocal changed
+                    data = original_read(descriptor, size)
+                    if not changed:
+                        changed = True
+                        executable.chmod(original_mode | stat.S_IWGRP)
+                    return data
+
+                try:
+                    with (
+                        mock.patch.object(
+                            self.installer.os, "read", side_effect=chmod_after_read
+                        ),
+                        self.assertRaisesRegex(RuntimeError, "changed"),
+                    ):
+                        digest_function(executable, label)
+                finally:
+                    executable.chmod(original_mode)
+
+    def test_python_311_floor_precedes_entrypoint_work(self) -> None:
+        entrypoints = (
+            ("installer", self.installer, lambda: self.installer.main(["--help"])),
+            (
+                "runtime",
+                self.manager,
+                lambda: self.manager.run(["--config", "/missing", "--version"]),
+            ),
+            (
+                "uninstaller",
+                self.uninstaller,
+                lambda: self.uninstaller.main(["--help"]),
+            ),
+        )
+        for label, module, entrypoint in entrypoints:
+            with self.subTest(component=label):
+                with (
+                    mock.patch.object(module.sys, "version_info", (3, 10, 14)),
+                    self.assertRaisesRegex(RuntimeError, "Python >= 3.11 is required"),
+                ):
+                    entrypoint()
 
     def test_uninstall_refuses_replacement_after_session_stop(self) -> None:
         self.install_v2()
@@ -200,6 +283,7 @@ class FilesystemTOCTOUTests(unittest.TestCase):
             "skill_tree_sha256",
             "codex_binary",
             "python_binary",
+            "dependency_hashes",
             "shell_rc_block_format",
             "shell_rc_backup_sha256",
             "shell_rc_created",

@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are applied to the latest 0.1.x release.
+Security fixes are applied to the latest 0.2.x release.
 
 ## Reporting a vulnerability
 
@@ -12,4 +12,4 @@ Include a clear description, affected version or commit, impact, relevant logs w
 
 ## Security boundaries
 
-This project manages local tmux sessions and local shell configuration. Its scoped ownership markers, stored digests, path validation, and installer refusal checks help avoid overwriting unrelated local files or stopping unrelated tmux sessions. It refuses symlinked managed paths and unsafe writable path components, and creates the configuration directory with mode `0700` and its config file with mode `0600`. These measures are not authentication, authorization, or isolation controls against the same operating-system account or a privileged user. Treat local configuration, tmux access, `CODEX_HOME`, and Codex transcripts according to your system's security model.
+This project manages local tmux sessions and local shell configuration. Its scoped ownership markers, path validation, launch-admission and registry locks, and runtime SHA-256 pins for Python, tmux, Codex, and the launcher help avoid overwriting unrelated local files, racing an installation change, dependency drift, or stopping unrelated tmux sessions. It refuses symlinked managed paths and unsafe writable path components, and creates the configuration directory with mode `0700` and its config file with mode `0600`. The Python interpreter is in the trusted computing base before it can self-check; hashes are a cooperative TOCTOU reduction, not authentication, authorization, or isolation against the same operating-system account or a privileged user. Install under private, non-group-writable prefixes when group writers are not trusted, and use separate operating-system identities for a real adversarial boundary. Locks are cooperative and advisory; abrupt process termination can leave validated residue for a later cleanup. Treat local configuration, tmux access, `CODEX_HOME`, and Codex transcripts according to your system's security model.

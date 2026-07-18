@@ -1,0 +1,174 @@
+{
+  "$schema": "https://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "uv",
+          "version": "0.11.29"
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "bom-ref": "codex-tmux-python-dev-lock",
+      "name": "codex-tmux Python development dependency lock",
+      "scope": "excluded",
+      "properties": [
+        {
+          "name": "codex-tmux:source-lock",
+          "value": "requirements-dev.lock"
+        },
+        {
+          "name": "codex-tmux:source-lock-sha256",
+          "value": "4c8d9b33b569ccf6105b2fde1a254bd5c630c74bd9ce329bd2df2f3024b351ec"
+        },
+        {
+          "name": "codex-tmux:generator-provenance",
+          "value": "uv 0.11.29 commit 901092ee1"
+        },
+        {
+          "name": "codex-tmux:distribution-scope",
+          "value": "development-test-only; no runtime Python packages"
+        },
+        {
+          "name": "codex-tmux:inventory-scope",
+          "value": "Python packages resolved by requirements-dev.lock only; excludes CI actions, Go tools, tmux, runner images, and system build inputs"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/coverage@7.10.7",
+      "name": "coverage",
+      "version": "7.10.7",
+      "scope": "excluded",
+      "purl": "pkg:pypi/coverage@7.10.7"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/mypy@1.17.1",
+      "name": "mypy",
+      "version": "1.17.1",
+      "scope": "excluded",
+      "purl": "pkg:pypi/mypy@1.17.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/mypy-extensions@1.1.0",
+      "name": "mypy-extensions",
+      "version": "1.1.0",
+      "scope": "excluded",
+      "purl": "pkg:pypi/mypy-extensions@1.1.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pathspec@1.1.1",
+      "name": "pathspec",
+      "version": "1.1.1",
+      "scope": "excluded",
+      "purl": "pkg:pypi/pathspec@1.1.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pyyaml@6.0.3",
+      "name": "pyyaml",
+      "version": "6.0.3",
+      "scope": "excluded",
+      "purl": "pkg:pypi/pyyaml@6.0.3"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/ruff@0.12.11",
+      "name": "ruff",
+      "version": "0.12.11",
+      "scope": "excluded",
+      "purl": "pkg:pypi/ruff@0.12.11"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/shellcheck-py@0.10.0.1",
+      "name": "shellcheck-py",
+      "version": "0.10.0.1",
+      "scope": "excluded",
+      "purl": "pkg:pypi/shellcheck-py@0.10.0.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/typing-extensions@4.16.0",
+      "name": "typing-extensions",
+      "version": "4.16.0",
+      "scope": "excluded",
+      "purl": "pkg:pypi/typing-extensions@4.16.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/yamllint@1.37.1",
+      "name": "yamllint",
+      "version": "1.37.1",
+      "scope": "excluded",
+      "purl": "pkg:pypi/yamllint@1.37.1"
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "codex-tmux-python-dev-lock",
+      "dependsOn": [
+        "pkg:pypi/coverage@7.10.7",
+        "pkg:pypi/mypy@1.17.1",
+        "pkg:pypi/ruff@0.12.11",
+        "pkg:pypi/shellcheck-py@0.10.0.1",
+        "pkg:pypi/yamllint@1.37.1"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/coverage@7.10.7",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/mypy@1.17.1",
+      "dependsOn": [
+        "pkg:pypi/mypy-extensions@1.1.0",
+        "pkg:pypi/pathspec@1.1.1",
+        "pkg:pypi/typing-extensions@4.16.0"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/mypy-extensions@1.1.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/pathspec@1.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/pyyaml@6.0.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/ruff@0.12.11",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/shellcheck-py@0.10.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/typing-extensions@4.16.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/yamllint@1.37.1",
+      "dependsOn": [
+        "pkg:pypi/pathspec@1.1.1",
+        "pkg:pypi/pyyaml@6.0.3"
+      ]
+    }
+  ]
+}

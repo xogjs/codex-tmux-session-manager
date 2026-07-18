@@ -18,10 +18,21 @@ import tempfile
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Dict, Iterator, List, NoReturn, Optional, Sequence, Tuple, cast
+from typing import (
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+    cast,
+)
 
 
 TOOL = "codex-tmux-session-manager"
+SKILL_NAME = "setup-codex-tmux-sessions"
 MANAGER_MARKER = "# codex-tmux-session-manager: managed-manager"
 SHIM_MARKER = "# codex-tmux-session-manager: managed-shim"
 LAUNCHER_MARKER = "# codex-tmux-session-manager: managed-launcher"
@@ -36,6 +47,18 @@ LEGACY_MANAGER_PAYLOAD_SHA256 = (
 LEGACY_SKILL_TREE_SHA256 = (
     "6f7d5c9b5f940efc813b79a694df321f995e64b4766c906f01cace8cbc477ee3"
 )
+SUPPORTED_HOMEBREW_PREFIXES = (
+    Path("/opt/homebrew"),
+    Path("/usr/local"),
+    Path("/home/linuxbrew/.linuxbrew"),
+)
+MINIMUM_PYTHON = (3, 11)
+DEPENDENCY_HASH_KEYS = {
+    "python_binary",
+    "tmux_binary",
+    "codex_binary",
+    "codex_launcher",
+}
 
 
 def default_shell_rc() -> Path:
@@ -43,6 +66,11 @@ def default_shell_rc() -> Path:
     return Path.home() / (
         ".zshrc" if shell == "zsh" else ".bashrc" if shell == "bash" else ".profile"
     )
+
+
+def require_supported_python() -> None:
+    if sys.version_info < MINIMUM_PYTHON:
+        fail("Python >= 3.11 is required")
 
 
 def default_config_dir() -> Path:
@@ -55,8 +83,16 @@ def default_config_dir() -> Path:
     return Path.home() / ".config" / "codex-tmux"
 
 
+class TerminalSafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(2, "{}: error: {}\n".format(self.prog, terminal_safe(message)))
+
+
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Install the Codex tmux session manager.")
+    p = TerminalSafeArgumentParser(
+        prog="install.py", description="Install the Codex tmux session manager."
+    )
     p.add_argument("--codex-bin", help="Path to the unwrapped Codex executable.")
     p.add_argument("--tmux-bin", help="Path to tmux (defaults to PATH lookup).")
     p.add_argument(
@@ -115,8 +151,28 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def terminal_safe(value: object) -> str:
+    """Render untrusted paths and process text without terminal control bytes."""
+    rendered: List[str] = []
+    for character in str(value):
+        codepoint = ord(character)
+        if character == "\n":
+            rendered.append(r"\n")
+        elif character == "\r":
+            rendered.append(r"\r")
+        elif character == "\t":
+            rendered.append(r"\t")
+        elif codepoint < 32 or 127 <= codepoint < 160:
+            rendered.append("\\x{:02x}".format(codepoint))
+        elif unicodedata.category(character) in {"Cc", "Cf", "Cs"}:
+            rendered.append("\\u{:04x}".format(codepoint))
+        else:
+            rendered.append(character)
+    return "".join(rendered)
+
+
 def fail(message: str) -> NoReturn:
-    raise RuntimeError(message)
+    raise RuntimeError(terminal_safe(message))
 
 
 def lexical_path(value: Path, label: str) -> Path:
@@ -319,13 +375,56 @@ def operation_lock(*resources: Path) -> Iterator[None]:
             os.close(fd)
 
 
+def validated_executable_path(value: Path, label: str) -> Path:
+    try:
+        path = value.expanduser().resolve(strict=True)
+    except OSError as exc:
+        fail("cannot resolve {}: {}".format(label, exc))
+    for component in _components(path):
+        try:
+            metadata = os.lstat(str(component))
+        except FileNotFoundError:
+            fail("{} does not exist: {}".format(label, path))
+        if stat.S_ISLNK(metadata.st_mode):
+            fail("refusing symlink in {} path: {}".format(label, component))
+        if component != path and not stat.S_ISDIR(metadata.st_mode):
+            fail("{} path component is not a directory: {}".format(label, component))
+        if metadata.st_uid not in (os.getuid(), 0):
+            fail("refusing {} owned by another account: {}".format(label, component))
+        writable_by_group = bool(metadata.st_mode & stat.S_IWGRP)
+        writable_by_world = bool(metadata.st_mode & stat.S_IWOTH)
+        sticky_root = (
+            metadata.st_uid == 0
+            and bool(metadata.st_mode & stat.S_ISVTX)
+            and component != path
+        )
+        homebrew_component = (
+            metadata.st_uid == os.getuid()
+            and writable_by_group
+            and not writable_by_world
+            # Homebrew intentionally keeps parts of its user-owned prefix
+            # group-writable on supported macOS/Linux installations.
+            and any(
+                component == prefix or prefix in component.parents
+                for prefix in SUPPORTED_HOMEBREW_PREFIXES
+            )
+            and component != path
+        )
+        if (writable_by_group or writable_by_world) and not (
+            sticky_root or homebrew_component
+        ):
+            fail("refusing {} writable by another account: {}".format(label, component))
+    metadata = os.lstat(str(path))
+    if not stat.S_ISREG(metadata.st_mode) or not os.access(str(path), os.X_OK):
+        fail("{} is not an executable file: {}".format(label, path))
+    return path
+
+
 def executable(value: Optional[str], name: str) -> str:
     candidate = value or shutil.which(name)
     if not candidate:
         fail("{} was not found; pass --{}-bin.".format(name, name))
-    path = Path(candidate).expanduser().resolve()
-    if not path.is_file() or not os.access(str(path), os.X_OK):
-        fail("{} is not an executable file: {}".format(name, path))
+    path = validated_executable_path(Path(candidate), "{} executable".format(name))
     return str(path)
 
 
@@ -355,7 +454,10 @@ def tmux_version(tmux_bin: str) -> Tuple[int, int]:
     match = next_match or release_match
     if match is None:
         fail("could not parse tmux version: {!r}".format(result.stdout.strip()))
-    return int(match.group(1)), int(match.group(2))
+    version = (int(match.group(1)), int(match.group(2)))
+    if version == (2, 6) and (next_match is not None or "-rc" in output):
+        fail("tmux >= 2.6 final is required (found {})".format(output))
+    return version
 
 
 def require_supported_tmux(tmux_bin: str) -> None:
@@ -935,13 +1037,25 @@ def backup_then_write_rc(
         require_optional_file_state(backup, backup_state, "shell startup backup")
     if dry_run:
         if rc_existed and keep_backup:
-            print("would back up {} to {} and update it".format(path, backup))
+            print(
+                terminal_safe(
+                    "would back up {} to {} and update it".format(path, backup)
+                )
+            )
         elif remove_empty_created and not new:
-            print("would remove installer-created shell startup file {}".format(path))
+            print(
+                terminal_safe(
+                    "would remove installer-created shell startup file {}".format(path)
+                )
+            )
         else:
-            print("would update shell startup file {}".format(path))
+            print(terminal_safe("would update shell startup file {}".format(path)))
         if not keep_backup and expected_backup_digest is not None:
-            print("would remove verified shell startup backup {}".format(backup))
+            print(
+                terminal_safe(
+                    "would remove verified shell startup backup {}".format(backup)
+                )
+            )
         return
     mode = stat.S_IMODE(os.lstat(str(path)).st_mode) if rc_existed else 0o600
     if rc_existed and keep_backup:
@@ -994,8 +1108,7 @@ def backup_then_write_rc(
             rollback.register_deleted(backup)
 
 
-def manager_payload(source: Path, manager_id: str) -> str:
-    original = source.read_text(encoding="utf-8")
+def manager_payload(original: str, manager_id: str) -> str:
     if original.startswith("#!"):
         first, separator, rest = original.partition("\n")
         return (
@@ -1024,22 +1137,414 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def tree_digest(path: Path) -> str:
-    """Return a stable digest of copied skill contents and file modes."""
-    digest = hashlib.sha256()
-    for entry in sorted(path.rglob("*"), key=lambda item: str(item.relative_to(path))):
-        relative = str(entry.relative_to(path)).replace(os.sep, "/")
-        metadata = os.lstat(str(entry))
-        if stat.S_ISLNK(metadata.st_mode):
-            fail("refusing symlink in skill destination: {}".format(entry))
-        kind = b"d" if stat.S_ISDIR(metadata.st_mode) else b"f"
-        digest.update(kind + b"\0" + relative.encode("utf-8") + b"\0")
-        digest.update(
-            "{:04o}".format(stat.S_IMODE(metadata.st_mode)).encode("ascii") + b"\0"
+def secure_dependency_digest(path: Path, label: str) -> str:
+    """Hash an executable by descriptor without following a replacement link."""
+    if validated_executable_path(path, label) != path:
+        fail("{} path changed before hashing".format(label))
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("secure dependency hashing is unavailable")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(str(path), flags)
+    except OSError as exc:
+        fail("cannot hash {}: {}".format(label, exc))
+    try:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid not in (os.getuid(), 0)
+            or before.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not before.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ):
+            fail("{} is not a trusted executable file: {}".format(label, path))
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        before_identity = (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+            before.st_mode,
+            before.st_uid,
+            before.st_gid,
+            before.st_nlink,
         )
-        if stat.S_ISREG(metadata.st_mode):
-            digest.update(entry.read_bytes())
+        after_identity = (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+            after.st_mode,
+            after.st_uid,
+            after.st_gid,
+            after.st_nlink,
+        )
+        try:
+            path_metadata = os.lstat(str(path))
+        except OSError as exc:
+            fail("{} changed while hashing: {} ({})".format(label, path, exc))
+        path_identity = (
+            path_metadata.st_dev,
+            path_metadata.st_ino,
+            path_metadata.st_size,
+            path_metadata.st_mtime_ns,
+            path_metadata.st_ctime_ns,
+            path_metadata.st_mode,
+            path_metadata.st_uid,
+            path_metadata.st_gid,
+            path_metadata.st_nlink,
+        )
+        if (
+            not stat.S_ISREG(path_metadata.st_mode)
+            or before_identity != after_identity
+            or after_identity != path_identity
+        ):
+            fail("{} changed while hashing: {}".format(label, path))
+        result = digest.hexdigest()
+    finally:
+        os.close(descriptor)
+    if validated_executable_path(path, label) != path:
+        fail("{} path changed after hashing".format(label))
+    return result
+
+
+def skill_copy_ignored(relative: Path) -> bool:
+    return "__pycache__" in relative.parts or relative.name.endswith(".pyc")
+
+
+def _read_regular_file_descriptor(descriptor: int) -> bytes:
+    chunks: List[bytes] = []
+    while True:
+        chunk = os.read(descriptor, 1024 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _collect_tree_entries(
+    directory_fd: int,
+    root: Path,
+    relative: Path,
+    label: str,
+    ignore_copy_exclusions: bool,
+    records: List[Tuple[str, bytes, int, bytes]],
+) -> None:
+    """Collect one tree through directory descriptors without following links."""
+    for entry in sorted(os.scandir(directory_fd), key=lambda item: item.name):
+        child_relative = relative / entry.name
+        display_path = root / child_relative
+        metadata = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(metadata.st_mode):
+            fail("refusing symlink in {}: {}".format(label, display_path))
+        if ignore_copy_exclusions and skill_copy_ignored(child_relative):
+            continue
+        relative_name = str(child_relative).replace(os.sep, "/")
+        if stat.S_ISDIR(metadata.st_mode):
+            child_fd = os.open(
+                entry.name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=directory_fd,
+            )
+            try:
+                opened = os.fstat(child_fd)
+                if not stat.S_ISDIR(opened.st_mode) or (
+                    opened.st_dev,
+                    opened.st_ino,
+                ) != (metadata.st_dev, metadata.st_ino):
+                    fail("{} changed while hashing: {}".format(label, display_path))
+                records.append(
+                    (
+                        relative_name,
+                        b"d",
+                        stat.S_IMODE(opened.st_mode),
+                        b"",
+                    )
+                )
+                _collect_tree_entries(
+                    child_fd,
+                    root,
+                    child_relative,
+                    label,
+                    ignore_copy_exclusions,
+                    records,
+                )
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(metadata.st_mode):
+            child_fd = os.open(
+                entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd
+            )
+            try:
+                opened = os.fstat(child_fd)
+                if not stat.S_ISREG(opened.st_mode) or (
+                    opened.st_dev,
+                    opened.st_ino,
+                ) != (metadata.st_dev, metadata.st_ino):
+                    fail("{} changed while hashing: {}".format(label, display_path))
+                content = _read_regular_file_descriptor(child_fd)
+                after = os.fstat(child_fd)
+                if not stat.S_ISREG(after.st_mode) or (
+                    after.st_dev,
+                    after.st_ino,
+                ) != (opened.st_dev, opened.st_ino):
+                    fail("{} changed while hashing: {}".format(label, display_path))
+                records.append(
+                    (
+                        relative_name,
+                        b"f",
+                        stat.S_IMODE(after.st_mode),
+                        content,
+                    )
+                )
+            finally:
+                os.close(child_fd)
+        else:
+            fail("refusing special file in {}: {}".format(label, display_path))
+
+
+def _tree_records(
+    path: Path,
+    label: str,
+    ignore_copy_exclusions: bool,
+) -> List[Tuple[str, bytes, int, bytes]]:
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        fail("safe tree inspection is unavailable on this platform")
+    root_fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+            fail("{} is not a directory: {}".format(label, path))
+        records: List[Tuple[str, bytes, int, bytes]] = []
+        _collect_tree_entries(
+            root_fd,
+            path,
+            Path(),
+            label,
+            ignore_copy_exclusions,
+            records,
+        )
+    finally:
+        os.close(root_fd)
+    return sorted(records, key=lambda record: record[0])
+
+
+def _digest_tree_records(
+    records: Sequence[Tuple[str, bytes, int, bytes]], include_modes: bool
+) -> str:
+    digest = hashlib.sha256()
+    for relative, kind, mode, content in records:
+        digest.update(kind + b"\0" + relative.encode("utf-8") + b"\0")
+        if include_modes:
+            digest.update("{:04o}".format(mode).encode("ascii") + b"\0")
+        if kind == b"f":
+            digest.update(content)
     return digest.hexdigest()
+
+
+def tree_digest(
+    path: Path,
+    label: str = "skill destination",
+    ignore_copy_exclusions: bool = False,
+) -> str:
+    """Return a stable digest of copied skill contents and file modes."""
+    return _digest_tree_records(
+        _tree_records(path, label, ignore_copy_exclusions), include_modes=True
+    )
+
+
+def capture_skill_source_state(path: Path) -> DirectoryState:
+    if path.name != SKILL_NAME:
+        fail("skill source directory must be named {}: {}".format(SKILL_NAME, path))
+    validate_path(path, "skill source", leaf_may_be_missing=False)
+    if not path.is_dir():
+        fail("skill source is not a directory: {}".format(path))
+    identity = file_identity(path)
+    digest = tree_digest(path, "skill source", ignore_copy_exclusions=True)
+    state = (identity, digest)
+    require_skill_source_state(path, state)
+    return state
+
+
+def require_skill_source_state(path: Path, state: DirectoryState) -> None:
+    identity, expected_digest = state
+    validate_path(path, "skill source", leaf_may_be_missing=False)
+    if not path.is_dir() or not identity_matches(path, identity):
+        fail("skill source changed after preflight; retry")
+    if tree_digest(
+        path, "skill source", ignore_copy_exclusions=True
+    ) != expected_digest or not identity_matches(path, identity):
+        fail("skill source changed after preflight; retry")
+
+
+def read_preflighted_skill_source_file(
+    path: Path, relative: Path, state: DirectoryState
+) -> bytes:
+    """Read a regular source file from the exact preflighted, no-link tree."""
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        fail("invalid relative skill source file: {}".format(relative))
+    identity, expected_digest = state
+    validate_path(path, "skill source", leaf_may_be_missing=False)
+    if not identity_matches(path, identity):
+        fail("skill source changed after preflight; retry")
+    records = _tree_records(path, "skill source", ignore_copy_exclusions=True)
+    if _digest_tree_records(records, include_modes=True) != expected_digest:
+        fail("skill source changed after preflight; retry")
+    relative_name = str(relative).replace(os.sep, "/")
+    matches = [
+        content
+        for name, kind, _mode, content in records
+        if name == relative_name and kind == b"f"
+    ]
+    if len(matches) != 1 or not identity_matches(path, identity):
+        fail("runtime manager source is missing or changed: {}".format(path / relative))
+    return matches[0]
+
+
+def _copy_skill_directory(
+    source_fd: int,
+    destination_fd: int,
+    source_root: Path,
+    relative: Path,
+) -> None:
+    entries = sorted(os.scandir(source_fd), key=lambda entry: entry.name)
+    for entry in entries:
+        child_relative = relative / entry.name
+        display_path = source_root / child_relative
+        metadata = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(metadata.st_mode):
+            fail("refusing symlink in skill source: {}".format(display_path))
+        if skill_copy_ignored(child_relative):
+            continue
+        mode = stat.S_IMODE(metadata.st_mode)
+        if stat.S_ISDIR(metadata.st_mode):
+            source_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            child_source_fd = os.open(entry.name, source_flags, dir_fd=source_fd)
+            try:
+                opened = os.fstat(child_source_fd)
+                if not stat.S_ISDIR(opened.st_mode) or (
+                    opened.st_dev,
+                    opened.st_ino,
+                ) != (metadata.st_dev, metadata.st_ino):
+                    fail("skill source changed while copying: {}".format(display_path))
+                os.mkdir(entry.name, mode=mode, dir_fd=destination_fd)
+                child_destination_fd = os.open(
+                    entry.name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=destination_fd,
+                )
+                try:
+                    os.fchmod(child_destination_fd, mode)
+                    _copy_skill_directory(
+                        child_source_fd,
+                        child_destination_fd,
+                        source_root,
+                        child_relative,
+                    )
+                finally:
+                    os.close(child_destination_fd)
+            finally:
+                os.close(child_source_fd)
+        elif stat.S_ISREG(metadata.st_mode):
+            source_file_fd = os.open(
+                entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=source_fd
+            )
+            try:
+                opened = os.fstat(source_file_fd)
+                if not stat.S_ISREG(opened.st_mode) or (
+                    opened.st_dev,
+                    opened.st_ino,
+                ) != (metadata.st_dev, metadata.st_ino):
+                    fail("skill source changed while copying: {}".format(display_path))
+                destination_file_fd = os.open(
+                    entry.name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=destination_fd,
+                )
+                try:
+                    os.fchmod(destination_file_fd, mode)
+                    while True:
+                        chunk = os.read(source_file_fd, 1024 * 1024)
+                        if not chunk:
+                            break
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(destination_file_fd, view)
+                            if written == 0:
+                                fail(
+                                    "could not finish copying skill source: {}".format(
+                                        display_path
+                                    )
+                                )
+                            view = view[written:]
+                    os.fsync(destination_file_fd)
+                    after = os.fstat(source_file_fd)
+                    if (after.st_dev, after.st_ino) != (
+                        metadata.st_dev,
+                        metadata.st_ino,
+                    ):
+                        fail(
+                            "skill source changed while copying: {}".format(
+                                display_path
+                            )
+                        )
+                finally:
+                    os.close(destination_file_fd)
+            finally:
+                os.close(source_file_fd)
+        else:
+            fail("refusing special file in skill source: {}".format(display_path))
+
+
+def copy_skill_tree(
+    source_root: Path,
+    destination: Path,
+    expected_source_state: DirectoryState,
+    destination_created: Optional[Callable[[Tuple[int, int]], None]] = None,
+) -> None:
+    """Copy a stable regular-file tree without ever following a source symlink."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        fail("safe skill copying is unavailable on this platform")
+    require_skill_source_state(source_root, expected_source_state)
+    source_fd = os.open(str(source_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        source_metadata = os.fstat(source_fd)
+        if (source_metadata.st_dev, source_metadata.st_ino) != expected_source_state[0]:
+            fail("skill source changed after preflight; retry")
+        destination.mkdir()
+        destination_identity = file_identity(destination)
+        destination_fd = os.open(
+            str(destination), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+        try:
+            opened_destination = os.fstat(destination_fd)
+            if (
+                opened_destination.st_dev,
+                opened_destination.st_ino,
+            ) != destination_identity:
+                fail("skill destination changed while starting copy; retry")
+            if destination_created is not None:
+                destination_created(destination_identity)
+            os.fchmod(destination_fd, stat.S_IMODE(source_metadata.st_mode))
+            _copy_skill_directory(source_fd, destination_fd, source_root, Path())
+        finally:
+            os.close(destination_fd)
+    finally:
+        os.close(source_fd)
+    require_skill_source_state(source_root, expected_source_state)
+    copied_digest = tree_digest(destination, "copied skill")
+    if copied_digest != expected_source_state[1]:
+        fail("copied skill does not match the preflighted source; retry")
 
 
 def legacy_manager_digests() -> set[str]:
@@ -1049,17 +1554,9 @@ def legacy_manager_digests() -> set[str]:
 
 def legacy_skill_digest(path: Path) -> str:
     """Digest the immutable legacy tree without trusting checkout file modes."""
-    digest = hashlib.sha256()
-    for entry in sorted(path.rglob("*"), key=lambda item: str(item.relative_to(path))):
-        relative = str(entry.relative_to(path)).replace(os.sep, "/")
-        metadata = os.lstat(str(entry))
-        if stat.S_ISLNK(metadata.st_mode):
-            fail("refusing symlink in skill destination: {}".format(entry))
-        kind = b"d" if stat.S_ISDIR(metadata.st_mode) else b"f"
-        digest.update(kind + b"\0" + relative.encode("utf-8") + b"\0")
-        if stat.S_ISREG(metadata.st_mode):
-            digest.update(entry.read_bytes())
-    return digest.hexdigest()
+    return _digest_tree_records(
+        _tree_records(path, "skill destination", False), include_modes=False
+    )
 
 
 def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
@@ -1086,6 +1583,7 @@ def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
         "shell_rc_backup_sha256",
         "shell_rc_created",
         "python_binary",
+        "dependency_hashes",
     }
     if set(config) - required - optional or not required.issubset(config):
         fail("installer refuses malformed schema v2 config")
@@ -1116,9 +1614,15 @@ def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
         r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", cast(str, config["session_prefix"])
     ):
         fail("installer refuses malformed schema v2 config")
-    if config["codex_launcher"] != str(config_dir / "codex_launcher.sh"):
+    if config["codex_launcher"] != str(
+        config_dir.resolve(strict=False) / "codex_launcher.sh"
+    ):
         fail("installer refuses malformed schema v2 config")
-    if "python_binary" in config and (
+    has_python_binary = "python_binary" in config
+    has_dependency_hashes = "dependency_hashes" in config
+    if has_python_binary != has_dependency_hashes:
+        fail("installer refuses malformed schema v2 config")
+    if has_python_binary and (
         not isinstance(config["python_binary"], str)
         or not Path(config["python_binary"]).is_absolute()
     ):
@@ -1151,6 +1655,18 @@ def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
         for value in hashes.values()
     ):
         fail("installer refuses malformed schema v2 config")
+    if has_dependency_hashes:
+        dependency_hashes = config.get("dependency_hashes")
+        if (
+            not isinstance(dependency_hashes, dict)
+            or set(dependency_hashes) != DEPENDENCY_HASH_KEYS
+            or any(
+                not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                for value in dependency_hashes.values()
+            )
+            or dependency_hashes["codex_launcher"] != hashes["internal_launcher"]
+        ):
+            fail("installer refuses malformed schema v2 config")
     if "default_directory" in config and not isinstance(
         config["default_directory"], str
     ):
@@ -1417,7 +1933,13 @@ def load_existing_config(path: Path, force: bool) -> Dict[str, object]:
 
 
 def skill_destination(codex_home: Path, source_root: Path) -> Path:
-    return codex_home / "skills" / source_root.name
+    if source_root.name != SKILL_NAME:
+        fail(
+            "skill source directory must be named {}: {}".format(
+                SKILL_NAME, source_root
+            )
+        )
+    return codex_home / "skills" / SKILL_NAME
 
 
 def ensure_skill_replaceable(
@@ -1460,19 +1982,25 @@ def install_skill(
     destination: Path,
     manager_id: str,
     dry_run: bool,
+    source_state: DirectoryState,
     rollback: Optional[Rollback] = None,
     expected_state: Optional[DirectoryState] = None,
 ) -> None:
+    require_skill_source_state(source_root, source_state)
     if destination == source_root:
         print(
-            "skill source is already installed at {}; skipping copy".format(destination)
+            terminal_safe(
+                "skill source is already installed at {}; skipping copy".format(
+                    destination
+                )
+            )
         )
         return
     if dry_run:
         require_optional_directory_state(
             destination, expected_state, "skill destination"
         )
-        print("would install skill to {}".format(destination))
+        print(terminal_safe("would install skill to {}".format(destination)))
         return
     ensure_directory(destination.parent, "CODEX_HOME/skills")
     require_optional_directory_state(destination, expected_state, "skill destination")
@@ -1485,18 +2013,12 @@ def install_skill(
             rollback.register_deleted(destination)
     else:
         require_optional_directory_state(destination, None, "skill destination")
-    try:
-        shutil.copytree(
-            source_root,
-            destination,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
-    except BaseException:
-        if rollback is not None and destination.exists():
-            rollback.register_created(destination, file_identity(destination))
-        raise
-    if rollback is not None:
-        rollback.register_created(destination, file_identity(destination))
+    register_created = (
+        (lambda identity: rollback.register_created(destination, identity))
+        if rollback is not None
+        else None
+    )
+    copy_skill_tree(source_root, destination, source_state, register_created)
     atomic_create_bytes(
         destination / ".codex-tmux-session-manager-installed",
         "{}\n".format(scoped_marker(TOOL, manager_id)).encode("utf-8"),
@@ -1537,6 +2059,7 @@ def validate_managed_path_layout(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    require_supported_python()
     args = parser().parse_args(argv)
     if args.default_dir and not args.default_dir.expanduser().is_dir():
         fail("--default-dir is not a directory: {}".format(args.default_dir))
@@ -1546,16 +2069,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fail("refusing broad --default-dir path: {}".format(default_directory))
 
     script_dir = Path(__file__).resolve().parent
+    skill_source_root = script_dir.parent
+    skill_source_state = capture_skill_source_state(skill_source_root)
     source = script_dir / "codex_tmux.py"
-    if not source.is_file():
-        fail("runtime manager source is missing: {}".format(source))
-    python_path = Path(sys.executable).resolve()
-    if not python_path.is_file() or not os.access(str(python_path), os.X_OK):
-        fail(
-            "running Python interpreter is not an executable file: {}".format(
-                python_path
-            )
-        )
+    source_content = read_preflighted_skill_source_file(
+        skill_source_root, Path("scripts") / "codex_tmux.py", skill_source_state
+    )
+    try:
+        source_text = source_content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        fail("runtime manager source is not UTF-8: {} ({})".format(source, exc))
+    python_path = validated_executable_path(
+        Path(sys.executable), "running Python interpreter"
+    )
     python_bin = str(python_path)
     codex_bin = executable(args.codex_bin, "codex")
     tmux_bin = executable(args.tmux_bin, "tmux")
@@ -1876,7 +2402,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     skill_path, skill_state, "skill destination"
                 )
 
-        manager = manager_payload(source, manager_id)
+        manager = manager_payload(source_text, manager_id)
         shim = '#!/bin/sh\n{}\nexec {} {} --config {} "$@"\n'.format(
             scoped_marker(SHIM_MARKER, manager_id),
             shell_quote(python_bin),
@@ -1897,6 +2423,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         if alias_enabled:
             artifact_hashes["raw_launcher"] = content_digest(internal_launcher)
+        dependency_hashes = {
+            "python_binary": secure_dependency_digest(
+                python_path, "running Python interpreter"
+            ),
+            "tmux_binary": secure_dependency_digest(Path(tmux_bin), "tmux executable"),
+            "codex_binary": secure_dependency_digest(
+                Path(codex_bin), "codex executable"
+            ),
+            "codex_launcher": artifact_hashes["internal_launcher"],
+        }
         rc_new = updated_rc_bytes(
             existing_rc,
             managed_block(bin_dir, manager_id),
@@ -1976,6 +2512,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "shell_rc_block_format": SHELL_RC_BLOCK_FORMAT,
             "shell_rc_created": rc_created,
             "artifact_hashes": artifact_hashes,
+            "dependency_hashes": dependency_hashes,
         }
         if alias_enabled and rc_changes and rc_existed:
             config["shell_rc_backup_sha256"] = bytes_digest(existing_rc)
@@ -2003,18 +2540,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if backup_state is not None:
             require_file_state(backup_path, backup_state, "shell startup backup")
         if args.dry_run:
-            print("would write manager data to {}".format(data_path))
-            print("would write Codex launcher to {}".format(internal_launcher_path))
-            print("would write shim to {}".format(shim_path))
+            print(terminal_safe("would write manager data to {}".format(data_path)))
+            print(
+                terminal_safe(
+                    "would write Codex launcher to {}".format(internal_launcher_path)
+                )
+            )
+            print(terminal_safe("would write shim to {}".format(shim_path)))
             if alias_enabled:
-                print("would write raw Codex launcher to {}".format(launcher_path))
-            print("would write config to {}".format(config_path))
+                print(
+                    terminal_safe(
+                        "would write raw Codex launcher to {}".format(launcher_path)
+                    )
+                )
+            print(terminal_safe("would write config to {}".format(config_path)))
             if skill_path is not None:
                 install_skill(
-                    script_dir.parent,
+                    skill_source_root,
                     skill_path,
                     manager_id,
                     True,
+                    skill_source_state,
                     expected_state=skill_state,
                 )
         else:
@@ -2137,10 +2683,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if skill_path is not None:
                     install_skill(
-                        script_dir.parent,
+                        skill_source_root,
                         skill_path,
                         manager_id,
                         False,
+                        skill_source_state,
                         rollback,
                         skill_state,
                     )
@@ -2183,8 +2730,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 backup_state,
             )
         print(
-            "{} complete; source file {}".format(
-                "dry run" if args.dry_run else "installation", source
+            terminal_safe(
+                "{} complete; source file {}".format(
+                    "dry run" if args.dry_run else "installation", source
+                )
             )
         )
     return 0
@@ -2193,6 +2742,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except RuntimeError as exc:
-        print("error: {}".format(exc), file=sys.stderr)
+    except Exception as exc:
+        print(terminal_safe("error: {}".format(exc)), file=sys.stderr)
         raise SystemExit(2)

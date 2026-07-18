@@ -1,4 +1,7 @@
+---
 interface:
   display_name: "Codex tmux sessions"
-  short_description: "Create and manage persistent named Codex CLI sessions"
-  default_prompt: "Use $setup-codex-tmux-sessions to install or safely manage persistent named Codex CLI sessions with tmux."
+  short_description: "Safely manage persistent named Codex CLI sessions"
+  default_prompt: >-
+    Use $setup-codex-tmux-sessions to inspect, preview, and safely install or
+    manage persistent named Codex CLI sessions with tmux.
