@@ -11,16 +11,17 @@ Thanks for improving `codex-tmux`.
 
 ## Development
 
-The project is intentionally implemented with the Python standard library. It supports Python 3.9+ on macOS and Linux and relies on tmux plus a standalone Codex CLI at runtime.
+The project is intentionally implemented with the Python standard library. It supports Python 3.11+ on x86_64/arm64 macOS and Linux, requires tmux 3.1c+, and pins a host-compatible native Codex runtime. The installer may statically resolve the recognized official `@openai/codex` npm wrapper, but it never executes arbitrary wrapper chains. The Codex `-C` and `resume` capabilities are assumed by the supported CLI contract; tests and `doctor` must not execute or probe them because that could have user-visible side effects.
 
-Go is needed only to run the pinned `actionlint` workflow check locally.
+Go 1.25.12 is needed only to run the commit-pinned `actionlint` workflow check locally. It is not a runtime or integration dependency.
 
 Install the exact development tools and run the relevant checks before submitting a change:
 
 ```sh
-python3 -m pip install -r requirements-dev.txt
-ruff check skills/setup-codex-tmux-sessions/scripts tests
-ruff format --check skills/setup-codex-tmux-sessions/scripts tests
+python3 -m pip install --only-binary=:all: --require-hashes -r requirements-dev.lock
+python3 -m pip check
+ruff check integration_adapter.py skills/setup-codex-tmux-sessions/references/integration_adapter.py skills/setup-codex-tmux-sessions/scripts tests
+ruff format --check integration_adapter.py skills/setup-codex-tmux-sessions/references/integration_adapter.py skills/setup-codex-tmux-sessions/scripts tests
 mypy
 sh -n install.sh
 shellcheck --shell=sh install.sh
@@ -29,7 +30,7 @@ python3 -m coverage erase
 python3 -m coverage run --branch -m unittest discover -v
 python3 -m coverage combine
 python3 -m coverage report --show-missing --fail-under=72
-go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+GOSUMDB=sum.golang.org GOTOOLCHAIN=local go run github.com/rhysd/actionlint/cmd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca
 ```
 
 The coverage gate includes branches and reports missing lines and branches; do not reduce the threshold or add exclusions merely to conceal misses. If you add a test, make it self-contained: use temporary files and a disposable tmux environment or a mock rather than a developer's real shell configuration, `CODEX_HOME`, tmux sessions, login state, or transcripts.
@@ -38,8 +39,29 @@ Use the installer and uninstaller `--dry-run` modes when validating filesystem o
 
 Commit author and committer email addresses must use a GitHub-provided noreply address. CI checks every reachable commit without printing noncompliant addresses; rewrite local history before opening a pull request if necessary.
 
-The CI matrix records its runner, Python, tmux, and development-tool versions. GitHub-hosted runner images, their Go toolchain, and tmux packages installed through APT or Homebrew are floating compatibility inputs rather than immutable dependencies, so the workflow does not claim a fully reproducible environment.
+## Supply-chain maintenance
+
+`requirements-dev.txt` is the small, human-reviewed set of direct development-tool inputs. `requirements-dev.lock` is the authoritative universal Python 3.11+ lock: it pins every transitive package and permits only reviewed SHA-256 artifacts. CI installs that lock with both `--require-hashes` and `--only-binary=:all:` and then runs `pip check`; none of these packages are runtime dependencies.
+
+Regenerate the lock with the recorded generator version and command, review every package and hash change, and run the supply-chain metadata tests:
+
+```sh
+uv pip compile --universal --python python3 --python-version 3.11 --generate-hashes requirements-dev.txt --output-file requirements-dev.lock
+python3 -m unittest -v tests.test_supply_chain.SupplyChainMetadataTests
+```
+
+The committed CycloneDX inventory at `sbom/dev-dependencies.cdx.json` is bound to the exact lock-file SHA-256. Its component set and dependency references are checked in CI. Update the inventory and its source-lock digest in the same change as a lock update. Dependency updates should also be checked with `pip-audit` in an isolated environment; Dependabot remains the continuous remote advisory source.
+
+The workflow installs Go 1.25.12 through the full-SHA-pinned `actions/setup-go` v6.5.0 action, then invokes actionlint commit `914e7df21a07ef503a81201c76d2b11c789d3fca`, the immutable commit behind upstream v1.7.12, with automatic toolchain switching disabled and the Go checksum database enabled. Do not replace either action reference with a mutable tag or branch.
+
+The minimum-version job downloads the upstream tmux 3.1c release asset and verifies SHA-256 `918f7220447bef33a1902d4faff05317afd9db4ae1c9971bef5c787ac6c88386` before compiling it and exercising real session lifecycle operations. This floor excludes versions affected by CVE-2020-27347; a vendor-backported older build cannot be distinguished safely from its `tmux -V` output. The normal matrix separately records current APT and Homebrew tmux versions. GitHub-hosted runner images, system build packages, and those current tmux packages remain floating compatibility inputs; they are never shipped as project artifacts.
 
 ## Pull requests
 
 Describe the user-visible change, the tests you ran, and any compatibility or migration considerations. Contributions are submitted under the [MIT License](LICENSE).
+
+## Releases
+
+Follow the candidate, explicit-approval, immutable-publication, and post-publication
+verification gates in [RELEASING.md](RELEASING.md). A passing tag workflow alone is
+not permission to publish, and a mutable tag is never an installation source.

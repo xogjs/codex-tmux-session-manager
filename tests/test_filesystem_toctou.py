@@ -16,6 +16,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import shutil
 from typing import Any
 from unittest import mock
 
@@ -24,6 +25,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 SCRIPTS = REPOSITORY / "skills" / "setup-codex-tmux-sessions" / "scripts"
 INSTALL = SCRIPTS / "install.py"
 UNINSTALL = SCRIPTS / "uninstall.py"
+MANAGER = SCRIPTS / "codex_tmux.py"
 
 
 def load_module(name: str, source: Path) -> Any:
@@ -52,10 +54,11 @@ class FilesystemTOCTOUTests(unittest.TestCase):
         self.home.mkdir()
         self.fake_codex = self.root / "codex"
         self.fake_tmux = self.root / "tmux"
-        self._write_executable(self.fake_codex, "#!/bin/sh\nexit 0\n")
+        self._copy_native_executable(self.fake_codex)
         self._write_executable(self.fake_tmux, "#!/bin/sh\nprintf 'tmux 3.4\\n'\n")
         self.installer = load_module("toctou_installer", INSTALL)
         self.uninstaller = load_module("toctou_uninstaller", UNINSTALL)
+        self.manager = load_module("toctou_manager", MANAGER)
         self.environment = {
             "HOME": str(self.home),
             "CODEX_HOME": str(self.codex_home),
@@ -65,12 +68,18 @@ class FilesystemTOCTOUTests(unittest.TestCase):
     def tearDown(self) -> None:
         sys.modules.pop("toctou_installer", None)
         sys.modules.pop("toctou_uninstaller", None)
+        sys.modules.pop("toctou_manager", None)
         self.temporary_directory.cleanup()
 
     @staticmethod
     def _write_executable(path: Path, content: str) -> None:
         path.write_text(content, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    @staticmethod
+    def _copy_native_executable(path: Path) -> None:
+        shutil.copyfile(Path(sys.executable), path)
+        path.chmod(0o700)
 
     @staticmethod
     def _atomic_replace(path: Path, content: bytes) -> None:
@@ -115,6 +124,86 @@ class FilesystemTOCTOUTests(unittest.TestCase):
             self.config_dir / "codex_launcher.sh",
             self.bin_dir / "codex-tmux",
         )
+
+    def test_dependency_digests_reject_replacement_and_chmod_during_read(
+        self,
+    ) -> None:
+        digest_functions = (
+            ("installer", self.installer.secure_dependency_digest),
+            ("runtime", self.manager.secure_file_digest),
+            ("uninstaller", self.uninstaller.secure_dependency_digest),
+        )
+        original_read = os.read
+        for label, digest_function in digest_functions:
+            with self.subTest(component=label, race="replace"):
+                executable = self.root / "{}-replace-executable".format(label)
+                self._write_executable(executable, "#!/bin/sh\nexit 0\n")
+                replacement = executable.with_name(executable.name + "-replacement")
+                replaced = False
+
+                def replace_after_read(descriptor: int, size: int) -> bytes:
+                    nonlocal replaced
+                    data = original_read(descriptor, size)
+                    if not replaced:
+                        replaced = True
+                        self._write_executable(replacement, "#!/bin/sh\nexit 9\n")
+                        os.replace(replacement, executable)
+                    return data
+
+                with (
+                    mock.patch.object(
+                        self.installer.os, "read", side_effect=replace_after_read
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "changed"),
+                ):
+                    digest_function(executable, label)
+
+            with self.subTest(component=label, race="chmod"):
+                executable = self.root / "{}-chmod-executable".format(label)
+                self._write_executable(executable, "#!/bin/sh\nexit 0\n")
+                original_mode = stat.S_IMODE(executable.stat().st_mode)
+                changed = False
+
+                def chmod_after_read(descriptor: int, size: int) -> bytes:
+                    nonlocal changed
+                    data = original_read(descriptor, size)
+                    if not changed:
+                        changed = True
+                        executable.chmod(original_mode | stat.S_IWGRP)
+                    return data
+
+                try:
+                    with (
+                        mock.patch.object(
+                            self.installer.os, "read", side_effect=chmod_after_read
+                        ),
+                        self.assertRaisesRegex(RuntimeError, "changed"),
+                    ):
+                        digest_function(executable, label)
+                finally:
+                    executable.chmod(original_mode)
+
+    def test_python_311_floor_precedes_entrypoint_work(self) -> None:
+        entrypoints = (
+            ("installer", self.installer, lambda: self.installer.main(["--help"])),
+            (
+                "runtime",
+                self.manager,
+                lambda: self.manager.run(["--config", "/missing", "--version"]),
+            ),
+            (
+                "uninstaller",
+                self.uninstaller,
+                lambda: self.uninstaller.main(["--help"]),
+            ),
+        )
+        for label, module, entrypoint in entrypoints:
+            with self.subTest(component=label):
+                with (
+                    mock.patch.object(module.sys, "version_info", (3, 10, 14)),
+                    self.assertRaisesRegex(RuntimeError, "Python >= 3.11 is required"),
+                ):
+                    entrypoint()
 
     def test_uninstall_refuses_replacement_after_session_stop(self) -> None:
         self.install_v2()
@@ -180,6 +269,34 @@ class FilesystemTOCTOUTests(unittest.TestCase):
 
         self.assertEqual(shim.read_bytes(), replacement)
 
+    def test_codex_native_resolution_hash_race_fails_before_writes(self) -> None:
+        """A replacement after static resolution cannot become the pinned runtime."""
+        replacement = self.root / "codex-replacement"
+        self._copy_native_executable(replacement)
+        original_digest = self.installer.secure_dependency_digest
+        replaced = False
+
+        def replace_before_codex_hash(path: Path, label: str, **kwargs: object) -> str:
+            nonlocal replaced
+            if label == "codex executable" and not replaced:
+                replaced = True
+                os.replace(replacement, path)
+            return original_digest(path, label, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, self.environment, clear=False),
+            mock.patch.object(
+                self.installer,
+                "secure_dependency_digest",
+                side_effect=replace_before_codex_hash,
+            ),
+            self.assertRaisesRegex(RuntimeError, "changed before hashing"),
+        ):
+            self.installer.main(self.install_arguments())
+
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.bin_dir.exists())
+
     def test_legacy_absent_rc_provenance_survives_migration(self) -> None:
         """An old install-created RC must be removed after migrate/uninstall."""
         with mock.patch.dict(os.environ, self.environment, clear=False):
@@ -200,6 +317,7 @@ class FilesystemTOCTOUTests(unittest.TestCase):
             "skill_tree_sha256",
             "codex_binary",
             "python_binary",
+            "dependency_hashes",
             "shell_rc_block_format",
             "shell_rc_backup_sha256",
             "shell_rc_created",

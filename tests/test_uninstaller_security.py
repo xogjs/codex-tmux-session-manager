@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -61,6 +62,12 @@ class UninstallerSecurityTest(unittest.TestCase):
                 "internal_launcher": "1" * 64,
                 "shim": "2" * 64,
             },
+            "dependency_hashes": {
+                "python_binary": "3" * 64,
+                "tmux_binary": "4" * 64,
+                "codex_binary": "5" * 64,
+                "codex_launcher": "1" * 64,
+            },
         }
 
     def write_v2_install(
@@ -106,6 +113,9 @@ class UninstallerSecurityTest(unittest.TestCase):
         for name, path in artifacts.items():
             path.write_text(contents[name], encoding="utf-8")
             hashes[name] = self.uninstaller.file_digest(path)
+        dependency_hashes = config["dependency_hashes"]
+        assert isinstance(dependency_hashes, dict)
+        dependency_hashes["codex_launcher"] = hashes["internal_launcher"]
         (config_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
         return config, artifacts
 
@@ -150,6 +160,81 @@ class UninstallerSecurityTest(unittest.TestCase):
                         self.uninstaller.exact_v2_config(
                             malformed, config_dir, codex_home
                         )
+
+    def test_session_shutdown_uses_the_manifest_pinned_python(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            manager_id = "manager-id"
+            data_path = root / "codex_tmux.py"
+            data_path.write_text(
+                "#!/usr/bin/env python3\n{}\n".format(
+                    self.uninstaller.scoped_marker(
+                        self.uninstaller.MANAGER_MARKER, manager_id
+                    )
+                ),
+                encoding="utf-8",
+            )
+            pinned_python = root / "pinned-python"
+            pinned_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            pinned_python.chmod(0o700)
+            pinned_digest = hashlib.sha256(pinned_python.read_bytes()).hexdigest()
+            config_path = root / "config.json"
+            config_path.write_text("{}\n", encoding="utf-8")
+
+            completed = mock.Mock(returncode=0)
+            with (
+                mock.patch.object(
+                    self.uninstaller.sys,
+                    "executable",
+                    str(root / "different-uninstaller-python"),
+                ),
+                mock.patch.object(
+                    self.uninstaller.subprocess,
+                    "run",
+                    return_value=completed,
+                ) as run_mock,
+            ):
+                stopped = self.uninstaller.stop_sessions(
+                    config_path,
+                    data_path,
+                    manager_id,
+                    pinned_python,
+                    pinned_digest,
+                    False,
+                )
+
+            self.assertTrue(stopped)
+            argv = run_mock.call_args.args[0]
+            self.assertEqual(
+                argv,
+                [
+                    str(pinned_python),
+                    "-I",
+                    str(data_path),
+                    "--config",
+                    str(config_path),
+                    "stop-all",
+                    "--yes",
+                ],
+            )
+
+            with (
+                mock.patch.object(
+                    self.uninstaller.subprocess,
+                    "run",
+                    return_value=completed,
+                ) as drift_run,
+                self.assertRaisesRegex(RuntimeError, "hash does not match"),
+            ):
+                self.uninstaller.stop_sessions(
+                    config_path,
+                    data_path,
+                    manager_id,
+                    pinned_python,
+                    "0" * 64,
+                    False,
+                )
+            drift_run.assert_not_called()
 
     def test_legacy_manifest_is_exact_before_any_stored_scope_is_used(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -382,6 +467,10 @@ class UninstallerSecurityTest(unittest.TestCase):
                         hashes = config["artifact_hashes"]
                         assert isinstance(hashes, dict)
                         hashes[artifact_name] = self.uninstaller.file_digest(path)
+                        if artifact_name == "internal_launcher":
+                            dependency_hashes = config["dependency_hashes"]
+                            assert isinstance(dependency_hashes, dict)
+                            dependency_hashes["codex_launcher"] = hashes[artifact_name]
                         config_path = root / "config" / "config.json"
                         config_path.write_text(json.dumps(config), encoding="utf-8")
 

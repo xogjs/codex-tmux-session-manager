@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,16 +14,28 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Dict, Iterator, List, NoReturn, Optional, Sequence, Tuple, cast
+from typing import (
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+    cast,
+)
 
 
 TOOL = "codex-tmux-session-manager"
+SKILL_NAME = "setup-codex-tmux-sessions"
 MANAGER_MARKER = "# codex-tmux-session-manager: managed-manager"
 SHIM_MARKER = "# codex-tmux-session-manager: managed-shim"
 LAUNCHER_MARKER = "# codex-tmux-session-manager: managed-launcher"
@@ -36,6 +50,27 @@ LEGACY_MANAGER_PAYLOAD_SHA256 = (
 LEGACY_SKILL_TREE_SHA256 = (
     "6f7d5c9b5f940efc813b79a694df321f995e64b4766c906f01cace8cbc477ee3"
 )
+SUPPORTED_HOMEBREW_PREFIXES = (
+    Path("/opt/homebrew"),
+    Path("/usr/local"),
+    Path("/home/linuxbrew/.linuxbrew"),
+)
+MINIMUM_PYTHON = (3, 11)
+NATIVE_HOST_PLATFORM = sys.platform
+DEPENDENCY_HASH_KEYS = {
+    "python_binary",
+    "tmux_binary",
+    "codex_binary",
+    "codex_launcher",
+}
+MAX_NATIVE_LOAD_COMMANDS = 4096
+MAX_NATIVE_FAT_ARCHITECTURES = 128
+MAX_NATIVE_HOST_SLICES = 8
+MAX_NATIVE_TABLE_SIZE = 64 * 1024 * 1024
+MINIMUM_TMUX_VERSION = (3, 1, 3)  # tmux 3.1c; earlier upstream is vulnerable.
+ELF64_HEADER_SIZE = 64
+ELF64_PROGRAM_HEADER_SIZE = 56
+MACHO64_HEADER_SIZE = 32
 
 
 def default_shell_rc() -> Path:
@@ -43,6 +78,11 @@ def default_shell_rc() -> Path:
     return Path.home() / (
         ".zshrc" if shell == "zsh" else ".bashrc" if shell == "bash" else ".profile"
     )
+
+
+def require_supported_python() -> None:
+    if sys.version_info < MINIMUM_PYTHON:
+        fail("Python >= 3.11 is required")
 
 
 def default_config_dir() -> Path:
@@ -55,9 +95,20 @@ def default_config_dir() -> Path:
     return Path.home() / ".config" / "codex-tmux"
 
 
+class TerminalSafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(2, "{}: error: {}\n".format(self.prog, terminal_safe(message)))
+
+
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Install the Codex tmux session manager.")
-    p.add_argument("--codex-bin", help="Path to the unwrapped Codex executable.")
+    p = TerminalSafeArgumentParser(
+        prog="install.py", description="Install the Codex tmux session manager."
+    )
+    p.add_argument(
+        "--codex-bin",
+        help="Path to a native Codex executable or recognized official npm wrapper.",
+    )
     p.add_argument("--tmux-bin", help="Path to tmux (defaults to PATH lookup).")
     p.add_argument(
         "--codex-home",
@@ -115,8 +166,108 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def terminal_safe(value: object) -> str:
+    """Render untrusted paths and process text without terminal control bytes."""
+    rendered: List[str] = []
+    for character in str(value):
+        codepoint = ord(character)
+        if character == "\n":
+            rendered.append(r"\n")
+        elif character == "\r":
+            rendered.append(r"\r")
+        elif character == "\t":
+            rendered.append(r"\t")
+        elif codepoint < 32 or 127 <= codepoint < 160:
+            rendered.append("\\x{:02x}".format(codepoint))
+        elif unicodedata.category(character) in {"Cc", "Cf", "Cs"}:
+            rendered.append("\\u{:04x}".format(codepoint))
+        else:
+            rendered.append(character)
+    return "".join(rendered)
+
+
 def fail(message: str) -> NoReturn:
-    raise RuntimeError(message)
+    raise RuntimeError(terminal_safe(message))
+
+
+class SkillDestinationChangedError(RuntimeError):
+    """The copied skill path can no longer be proven installer-owned."""
+
+
+def descriptor_acl_error(descriptor: int) -> Optional[str]:
+    """Return a fail-closed error for an unsafe macOS extended ACL."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        get_acl = library.acl_get_fd_np
+        get_entry = library.acl_get_entry
+        get_tag = library.acl_get_tag_type
+        validate_acl = library.acl_valid
+        free_acl = library.acl_free
+    except (AttributeError, OSError):
+        return "extended ACL validation is unavailable"
+    get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+    get_acl.restype = ctypes.c_void_p
+    get_entry.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    get_entry.restype = ctypes.c_int
+    get_tag.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+    get_tag.restype = ctypes.c_int
+    validate_acl.argtypes = (ctypes.c_void_p,)
+    validate_acl.restype = ctypes.c_int
+    free_acl.argtypes = (ctypes.c_void_p,)
+    free_acl.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = get_acl(descriptor, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        return (
+            None
+            if ctypes.get_errno() == errno.ENOENT
+            else "cannot inspect extended ACL"
+        )
+    problem: Optional[str] = None
+    try:
+        ctypes.set_errno(0)
+        if validate_acl(acl) != 0:
+            problem = "extended ACL is invalid"
+        entry_id = 0  # ACL_FIRST_ENTRY
+        entry_count = 0
+        while problem is None:
+            if entry_count >= 4096:
+                problem = "extended ACL contains too many entries"
+                break
+            entry = ctypes.c_void_p()
+            ctypes.set_errno(0)
+            result = get_entry(acl, entry_id, ctypes.byref(entry))
+            if result == 0:  # macOS reports success as zero.
+                entry_count += 1
+                tag = ctypes.c_int()
+                if get_tag(entry, ctypes.byref(tag)) != 0:
+                    problem = "cannot inspect extended ACL entry"
+                elif tag.value == 1:  # ACL_EXTENDED_ALLOW
+                    problem = "extended ACL grants additional access"
+                elif tag.value != 2:  # ACL_EXTENDED_DENY
+                    problem = "extended ACL contains an unsupported entry"
+                entry_id = -1  # ACL_NEXT_ENTRY
+            elif result == -1 and entry_id == -1 and ctypes.get_errno() == errno.EINVAL:
+                break
+            else:
+                problem = "cannot enumerate extended ACL"
+    finally:
+        ctypes.set_errno(0)
+        if free_acl(acl) != 0 and problem is None:
+            problem = "cannot release extended ACL"
+    return problem
+
+
+def validate_descriptor_acl(descriptor: int, label: str) -> None:
+    problem = descriptor_acl_error(descriptor)
+    if problem is not None:
+        fail("refusing {}: {}".format(label, problem))
 
 
 def lexical_path(value: Path, label: str) -> Path:
@@ -142,24 +293,37 @@ def _components(path: Path) -> Iterator[Path]:
         yield current
 
 
-def _safe_metadata(path: Path, label: str, require_directory: bool) -> None:
+def _safe_metadata(path: Path, label: str, require_directory: bool) -> bool:
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("secure {} validation is unavailable".format(label))
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    if require_directory:
+        if not hasattr(os, "O_DIRECTORY"):
+            fail("secure {} validation is unavailable".format(label))
+        flags |= os.O_DIRECTORY
     try:
-        metadata = os.lstat(str(path))
+        descriptor = os.open(str(path), flags)
     except FileNotFoundError:
-        return
-    if stat.S_ISLNK(metadata.st_mode):
-        fail("refusing symlink in {} path: {}".format(label, path))
-    if require_directory and not stat.S_ISDIR(metadata.st_mode):
-        fail("{} path component is not a directory: {}".format(label, path))
-    if metadata.st_uid not in (os.getuid(), 0):
-        fail("refusing {} owned by another account: {}".format(label, path))
-    writable_by_others = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    # A root-owned sticky directory such as /tmp cannot be used by another
-    # account to replace this account's entries.  Other writable directories can.
-    if writable_by_others and not (
-        metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
-    ):
-        fail("refusing {} writable by another account: {}".format(label, path))
+        return False
+    except OSError as exc:
+        fail("refusing unsafe {} path: {}".format(label, exc))
+    try:
+        metadata = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        if require_directory and not stat.S_ISDIR(metadata.st_mode):
+            fail("{} path component is not a directory: {}".format(label, path))
+        if metadata.st_uid not in (os.getuid(), 0):
+            fail("refusing {} owned by another account: {}".format(label, path))
+        writable_by_others = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        # A root-owned sticky directory such as /tmp cannot be used by another
+        # account to replace this account's entries.  Other writable directories can.
+        if writable_by_others and not (
+            metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
+        ):
+            fail("refusing {} writable by another account: {}".format(label, path))
+    finally:
+        os.close(descriptor)
+    return True
 
 
 def validate_path(path: Path, label: str, leaf_may_be_missing: bool = True) -> None:
@@ -169,14 +333,11 @@ def validate_path(path: Path, label: str, leaf_may_be_missing: bool = True) -> N
     for index, component in enumerate(components):
         if missing_seen:
             continue
-        try:
-            os.lstat(str(component))
-        except FileNotFoundError:
+        if not _safe_metadata(component, label, index < len(components) - 1):
             missing_seen = True
             if index == len(components) - 1 and not leaf_may_be_missing:
                 fail("{} does not exist: {}".format(label, path))
             continue
-        _safe_metadata(component, label, index < len(components) - 1)
 
 
 def ensure_directory(path: Path, label: str, mode: int = 0o700) -> None:
@@ -286,6 +447,7 @@ def operation_lock(*resources: Path) -> Iterator[None]:
             except FileExistsError:
                 pass
         metadata = os.lstat(str(lock_root))
+        _safe_metadata(lock_root, "installer lock root", True)
         if (
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_uid != os.getuid()
@@ -302,35 +464,91 @@ def operation_lock(*resources: Path) -> Iterator[None]:
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             fd = os.open(str(lock_path), flags, 0o600)
+            fds.append(fd)
             metadata = os.fstat(fd)
+            validate_descriptor_acl(fd, "installer lock")
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid not in (
                 os.getuid(),
                 0,
             ):
-                os.close(fd)
                 fail("refusing unsafe installer lock {}".format(lock_path))
             if metadata.st_uid == os.getuid():
                 os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
-            fds.append(fd)
         yield
     finally:
         for fd in reversed(fds):
             os.close(fd)
 
 
+def validated_executable_path(value: Path, label: str) -> Path:
+    try:
+        path = value.expanduser().resolve(strict=True)
+    except OSError as exc:
+        fail("cannot resolve {}: {}".format(label, exc))
+    for component in _components(path):
+        try:
+            metadata = os.lstat(str(component))
+        except FileNotFoundError:
+            fail("{} does not exist: {}".format(label, path))
+        if stat.S_ISLNK(metadata.st_mode):
+            fail("refusing symlink in {} path: {}".format(label, component))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        if component != path:
+            if not hasattr(os, "O_DIRECTORY"):
+                fail("secure {} validation is unavailable".format(label))
+            flags |= os.O_DIRECTORY
+        try:
+            descriptor = os.open(str(component), flags)
+        except OSError as exc:
+            fail("cannot inspect {}: {}".format(label, exc))
+        try:
+            metadata = os.fstat(descriptor)
+            validate_descriptor_acl(descriptor, label)
+        finally:
+            os.close(descriptor)
+        if component != path and not stat.S_ISDIR(metadata.st_mode):
+            fail("{} path component is not a directory: {}".format(label, component))
+        if metadata.st_uid not in (os.getuid(), 0):
+            fail("refusing {} owned by another account: {}".format(label, component))
+        writable_by_group = bool(metadata.st_mode & stat.S_IWGRP)
+        writable_by_world = bool(metadata.st_mode & stat.S_IWOTH)
+        sticky_root = (
+            metadata.st_uid == 0
+            and bool(metadata.st_mode & stat.S_ISVTX)
+            and component != path
+        )
+        homebrew_component = (
+            metadata.st_uid == os.getuid()
+            and writable_by_group
+            and not writable_by_world
+            # Homebrew intentionally keeps parts of its user-owned prefix
+            # group-writable on supported macOS/Linux installations.
+            and any(
+                component == prefix or prefix in component.parents
+                for prefix in SUPPORTED_HOMEBREW_PREFIXES
+            )
+            and component != path
+        )
+        if (writable_by_group or writable_by_world) and not (
+            sticky_root or homebrew_component
+        ):
+            fail("refusing {} writable by another account: {}".format(label, component))
+    if not stat.S_ISREG(metadata.st_mode) or not os.access(str(path), os.X_OK):
+        fail("{} is not an executable file: {}".format(label, path))
+    return path
+
+
 def executable(value: Optional[str], name: str) -> str:
     candidate = value or shutil.which(name)
     if not candidate:
         fail("{} was not found; pass --{}-bin.".format(name, name))
-    path = Path(candidate).expanduser().resolve()
-    if not path.is_file() or not os.access(str(path), os.X_OK):
-        fail("{} is not an executable file: {}".format(name, path))
+    path = validated_executable_path(Path(candidate), "{} executable".format(name))
     return str(path)
 
 
-def tmux_version(tmux_bin: str) -> Tuple[int, int]:
-    """Return the tmux major/minor version from its argv-safe version probe."""
+def tmux_version(tmux_bin: str) -> Tuple[int, int, int]:
+    """Return a monotonic tmux release key from its argv-safe version probe."""
     try:
         result = subprocess.run(
             [tmux_bin, "-V"],
@@ -351,17 +569,21 @@ def tmux_version(tmux_bin: str) -> Tuple[int, int]:
         )
     output = result.stdout.strip()
     next_match = re.fullmatch(r"tmux[ \t]+next-(\d+)\.(\d+)", output)
-    release_match = re.fullmatch(r"tmux[ \t]+(\d+)\.(\d+)(?:[a-z]|-rc\d*)?", output)
+    release_match = re.fullmatch(r"tmux[ \t]+(\d+)\.(\d+)([a-z]|-rc\d*)?", output)
     match = next_match or release_match
     if match is None:
         fail("could not parse tmux version: {!r}".format(result.stdout.strip()))
-    return int(match.group(1)), int(match.group(2))
+    suffix = "" if next_match is not None else (match.group(3) or "")
+    patch = -1 if next_match is not None or suffix.startswith("-rc") else 0
+    if len(suffix) == 1:
+        patch = ord(suffix) - ord("a") + 1
+    return int(match.group(1)), int(match.group(2)), patch
 
 
 def require_supported_tmux(tmux_bin: str) -> None:
     version = tmux_version(tmux_bin)
-    if version < (2, 6):
-        fail("tmux >= 2.6 is required (found {}.{})".format(*version))
+    if version < MINIMUM_TMUX_VERSION:
+        fail("tmux >= 3.1c is required")
 
 
 def fsync_parent(path: Path) -> None:
@@ -389,11 +611,13 @@ def atomic_write_bytes(
     fd, temporary = tempfile.mkstemp(
         prefix=".{}-".format(path.name), dir=str(path.parent)
     )
-    metadata = os.fstat(fd)
-    identity = (metadata.st_dev, metadata.st_ino)
     try:
+        metadata = os.fstat(fd)
+        identity = (metadata.st_dev, metadata.st_ino)
+        validate_descriptor_acl(fd, label)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            fd = -1
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -411,6 +635,8 @@ def atomic_write_bytes(
         fsync_parent(path)
         return identity
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         try:
             os.unlink(temporary)
         except FileNotFoundError:
@@ -442,6 +668,7 @@ def atomic_create_bytes(
     fd = os.open(str(path), flags, mode)
     identity = (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
     try:
+        validate_descriptor_acl(fd, label)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
@@ -461,6 +688,56 @@ def atomic_create_bytes(
 
 FileState = Tuple[Tuple[int, int], bytes]
 DirectoryState = Tuple[Tuple[int, int], str]
+DescriptorState = Tuple[int, int, int]
+TreeRecord = Tuple[str, bytes, int, bytes]
+StableNodeState = Tuple[int, int, int, int, int, int, int, int]
+
+
+def stable_node_state(metadata: os.stat_result) -> StableNodeState:
+    """Return mutation-sensitive metadata for one opened tree entry."""
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_mode,
+        metadata.st_uid,
+        metadata.st_nlink,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def require_path_binds_descriptor(
+    path: Path,
+    descriptor: int,
+    expected: Optional[DescriptorState],
+    label: str,
+) -> DescriptorState:
+    """Prove that a canonical pathname still names one open directory."""
+    try:
+        before = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        current = os.lstat(path)
+        after = os.fstat(descriptor)
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} path no longer names the opened directory; retry".format(label)
+        ) from exc
+    before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+    current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    if (
+        not stat.S_ISDIR(before.st_mode)
+        or not stat.S_ISDIR(current.st_mode)
+        or not stat.S_ISDIR(after.st_mode)
+        or before_state != current_state
+        or current_state != after_state
+        or (expected is not None and after_state != expected)
+    ):
+        raise SkillDestinationChangedError(
+            "{} path no longer names the opened directory; retry".format(label)
+        )
+    return after_state
 
 
 def capture_file_state(path: Path, label: str) -> FileState:
@@ -562,6 +839,7 @@ class Snapshot:
         self.is_directory = is_directory
         self.original_identity = original_identity
         self.mutation_identity: Optional[Tuple[int, int]] = None
+        self.mutation_ctime_ns: Optional[int] = None
         self.deleted = False
 
 
@@ -571,6 +849,7 @@ class Rollback:
     def __init__(self) -> None:
         self._snapshots: List[Snapshot] = []
         self._created_directories: List[Tuple[Path, Tuple[int, int]]] = []
+        self._preserved_paths: set[Path] = set()
         self._temporary = Path(tempfile.mkdtemp(prefix="{}-rollback-".format(TOOL)))
         self._retain_recovery = False
 
@@ -607,16 +886,26 @@ class Rollback:
         return snapshot
 
     def register_created(
-        self, path: Path, identity: Optional[Tuple[int, int]] = None
+        self,
+        path: Path,
+        identity: Optional[Tuple[int, int]] = None,
+        ctime_ns: Optional[int] = None,
     ) -> None:
         snapshot = self._snapshot(path)
         snapshot.mutation_identity = identity or file_identity(path)
+        snapshot.mutation_ctime_ns = ctime_ns
         snapshot.deleted = False
 
     def register_deleted(self, path: Path) -> None:
         snapshot = self._snapshot(path)
         snapshot.mutation_identity = None
+        snapshot.mutation_ctime_ns = None
         snapshot.deleted = True
+
+    def preserve(self, path: Path) -> None:
+        """Never remove a path whose installer ownership became ambiguous."""
+        self._snapshot(path)
+        self._preserved_paths.add(path)
 
     def ensure_tracked_directory(
         self, path: Path, label: str, mode: int = 0o700
@@ -650,6 +939,14 @@ class Rollback:
             path = snapshot.path
             backup = snapshot.backup
             try:
+                if path in self._preserved_paths:
+                    change = (
+                        "created" if snapshot.original_identity is None else "changed"
+                    )
+                    failures.append(
+                        "{}: concurrently {} path preserved".format(path, change)
+                    )
+                    continue
                 if snapshot.mutation_identity is None and not snapshot.deleted:
                     if snapshot.original_identity is None and path.exists():
                         failures.append(
@@ -665,9 +962,18 @@ class Rollback:
                     continue
                 validate_path(path, "rollback destination")
                 if path.exists():
-                    if snapshot.mutation_identity is None or not identity_matches(
-                        path, snapshot.mutation_identity
-                    ):
+                    mutation_matches = (
+                        snapshot.mutation_identity is not None
+                        and identity_matches(path, snapshot.mutation_identity)
+                    )
+                    if mutation_matches and snapshot.mutation_ctime_ns is not None:
+                        try:
+                            mutation_matches = (
+                                os.lstat(path).st_ctime_ns == snapshot.mutation_ctime_ns
+                            )
+                        except OSError:
+                            mutation_matches = False
+                    if not mutation_matches:
                         failures.append(
                             "{}: changed by another process; preserved".format(path)
                         )
@@ -935,13 +1241,25 @@ def backup_then_write_rc(
         require_optional_file_state(backup, backup_state, "shell startup backup")
     if dry_run:
         if rc_existed and keep_backup:
-            print("would back up {} to {} and update it".format(path, backup))
+            print(
+                terminal_safe(
+                    "would back up {} to {} and update it".format(path, backup)
+                )
+            )
         elif remove_empty_created and not new:
-            print("would remove installer-created shell startup file {}".format(path))
+            print(
+                terminal_safe(
+                    "would remove installer-created shell startup file {}".format(path)
+                )
+            )
         else:
-            print("would update shell startup file {}".format(path))
+            print(terminal_safe("would update shell startup file {}".format(path)))
         if not keep_backup and expected_backup_digest is not None:
-            print("would remove verified shell startup backup {}".format(backup))
+            print(
+                terminal_safe(
+                    "would remove verified shell startup backup {}".format(backup)
+                )
+            )
         return
     mode = stat.S_IMODE(os.lstat(str(path)).st_mode) if rc_existed else 0o600
     if rc_existed and keep_backup:
@@ -994,8 +1312,7 @@ def backup_then_write_rc(
             rollback.register_deleted(backup)
 
 
-def manager_payload(source: Path, manager_id: str) -> str:
-    original = source.read_text(encoding="utf-8")
+def manager_payload(original: str, manager_id: str) -> str:
     if original.startswith("#!"):
         first, separator, rest = original.partition("\n")
         return (
@@ -1024,22 +1341,1409 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def tree_digest(path: Path) -> str:
-    """Return a stable digest of copied skill contents and file modes."""
-    digest = hashlib.sha256()
-    for entry in sorted(path.rglob("*"), key=lambda item: str(item.relative_to(path))):
-        relative = str(entry.relative_to(path)).replace(os.sep, "/")
-        metadata = os.lstat(str(entry))
-        if stat.S_ISLNK(metadata.st_mode):
-            fail("refusing symlink in skill destination: {}".format(entry))
-        kind = b"d" if stat.S_ISDIR(metadata.st_mode) else b"f"
-        digest.update(kind + b"\0" + relative.encode("utf-8") + b"\0")
-        digest.update(
-            "{:04o}".format(stat.S_IMODE(metadata.st_mode)).encode("ascii") + b"\0"
+def native_host_cpu_type() -> int:
+    machine = os.uname().machine.lower()
+    if machine in {"x86_64", "amd64"}:
+        return 0x01000007
+    if machine in {"arm64", "aarch64"}:
+        return 0x0100000C
+    fail("unsupported native Codex architecture: {}".format(machine))
+
+
+def native_host_elf_machine() -> int:
+    machine = os.uname().machine.lower()
+    if machine in {"x86_64", "amd64"}:
+        return 62
+    if machine in {"arm64", "aarch64"}:
+        return 183
+    fail("unsupported native Codex architecture: {}".format(machine))
+
+
+def _validate_native_region(offset: int, size: int, file_size: int) -> None:
+    if offset < 0 or size < 0 or offset > file_size or size > file_size - offset:
+        fail("native executable has an out-of-bounds region")
+
+
+def _pread_exact(descriptor: int, offset: int, size: int, file_size: int) -> bytes:
+    _validate_native_region(offset, size, file_size)
+    if size > MAX_NATIVE_TABLE_SIZE:
+        fail("native executable has an excessive table")
+    try:
+        result = os.pread(descriptor, size, offset)
+    except OSError as exc:
+        fail("cannot inspect native executable: {}".format(exc))
+    if len(result) != size:
+        fail("native executable is truncated")
+    return result
+
+
+def _unpack_native(format_string: str, data: bytes) -> Tuple[int, ...]:
+    try:
+        return cast(Tuple[int, ...], struct.unpack(format_string, data))
+    except struct.error as exc:
+        fail("malformed native executable header: {}".format(exc))
+
+
+def _validate_elf64_descriptor(descriptor: int, file_size: int) -> None:
+    if not NATIVE_HOST_PLATFORM.startswith("linux"):
+        fail("ELF executable is not compatible with this host")
+    header = _pread_exact(descriptor, 0, ELF64_HEADER_SIZE, file_size)
+    if header[:4] != b"\x7fELF":
+        fail("malformed ELF executable")
+    if header[4:7] != b"\x02\x01\x01":
+        fail("ELF executable must be 64-bit little-endian version 1")
+    (
+        executable_type,
+        machine,
+        version,
+        entry,
+        program_offset,
+        _section_offset,
+        _flags,
+        header_size,
+        program_entry_size,
+        program_count,
+        _section_entry_size,
+        _section_count,
+        _section_names,
+    ) = _unpack_native("<HHIQQQIHHHHHH", header[16:])
+    if executable_type not in {2, 3} or version != 1:
+        fail("ELF executable is not ET_EXEC or ET_DYN")
+    if machine != native_host_elf_machine():
+        fail("ELF executable architecture does not match this host")
+    if (
+        header_size != ELF64_HEADER_SIZE
+        or program_entry_size != ELF64_PROGRAM_HEADER_SIZE
+    ):
+        fail("ELF executable has an invalid header size")
+    if not 0 < program_count <= MAX_NATIVE_LOAD_COMMANDS:
+        fail("ELF executable has an invalid program-header count")
+    table_size = program_entry_size * program_count
+    if program_offset < header_size or table_size > MAX_NATIVE_TABLE_SIZE:
+        fail("ELF executable has an invalid program-header table")
+    program_headers = _pread_exact(descriptor, program_offset, table_size, file_size)
+    if entry == 0:
+        fail("ELF executable has no entry point")
+    entry_in_executable_segment = False
+    interpreter_count = 0
+    maximum_uint64 = (1 << 64) - 1
+    for index in range(program_count):
+        program_header = program_headers[
+            index * program_entry_size : (index + 1) * program_entry_size
+        ]
+        (
+            segment_type,
+            segment_flags,
+            segment_offset,
+            virtual_address,
+            _physical_address,
+            file_bytes,
+            memory_bytes,
+            alignment,
+        ) = _unpack_native("<IIQQQQQQ", program_header)
+        _validate_native_region(segment_offset, file_bytes, file_size)
+        if file_bytes > memory_bytes:
+            fail("ELF executable segment filesz exceeds memsz")
+        if (
+            virtual_address > maximum_uint64 - memory_bytes
+            or virtual_address > maximum_uint64 - file_bytes
+        ):
+            fail("ELF executable segment address overflows")
+        if alignment not in {0, 1}:
+            if alignment & (alignment - 1):
+                fail("ELF executable segment alignment is not a power of two")
+            if segment_offset % alignment != virtual_address % alignment:
+                fail("ELF executable segment alignment is inconsistent")
+        if segment_type == 3:
+            interpreter_count += 1
+            if interpreter_count > 1 or not 2 <= file_bytes <= 4096:
+                fail("ELF executable has an invalid PT_INTERP size or count")
+            interpreter = _pread_exact(
+                descriptor, segment_offset, file_bytes, file_size
+            )
+            interpreter_path = interpreter[:-1]
+            if (
+                interpreter[-1:] != b"\0"
+                or b"\0" in interpreter_path
+                or not interpreter_path.startswith(b"/")
+                or interpreter_path.endswith(b"/")
+                or any(
+                    component in {b"", b".", b".."}
+                    for component in interpreter_path.split(b"/")[1:]
+                )
+            ):
+                fail("ELF executable has an invalid PT_INTERP path")
+        if (
+            segment_type == 1
+            and segment_flags & 0x1
+            and virtual_address <= entry < virtual_address + file_bytes
+        ):
+            entry_in_executable_segment = True
+    if not entry_in_executable_segment:
+        fail("ELF entry point is not in a file-backed executable PT_LOAD segment")
+
+
+def _macho_byte_order(magic: bytes) -> Optional[str]:
+    if magic in {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}:
+        return ">" if magic.startswith(b"\xca") else "<"
+    if magic in {b"\xfe\xed\xfa\xcf", b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca"}:
+        return "<" if magic.startswith((b"\xbe", b"\xbf")) else ">"
+    return None
+
+
+def _validate_macho_string_command(
+    descriptor: int,
+    cursor: int,
+    command_size: int,
+    minimum_size: int,
+    slice_end: int,
+    byte_order: str,
+) -> None:
+    if command_size < minimum_size:
+        fail("Mach-O executable has a short string load command")
+    command = _pread_exact(descriptor, cursor, command_size, slice_end)
+    string_offset = _unpack_native(byte_order + "I", command[8:12])[0]
+    if string_offset < minimum_size or string_offset >= command_size:
+        fail("Mach-O executable has an invalid load-command string offset")
+    if b"\0" not in command[string_offset:]:
+        fail("Mach-O executable has an unterminated load-command string")
+
+
+def _validate_macho_linkedit_region(
+    descriptor: int,
+    cursor: int,
+    command_size: int,
+    slice_size: int,
+    slice_end: int,
+    byte_order: str,
+) -> None:
+    if command_size != 16:
+        fail("Mach-O executable has an invalid linkedit_data_command")
+    command = _pread_exact(descriptor, cursor, 16, slice_end)
+    _command, _size, data_offset, data_size = _unpack_native(
+        byte_order + "IIII", command
+    )
+    _validate_native_region(data_offset, data_size, slice_size)
+
+
+def _validate_macho_thin_descriptor(
+    descriptor: int,
+    offset: int,
+    size: int,
+    expected_cpu: Optional[int],
+    expected_cpu_subtype: Optional[int] = None,
+) -> int:
+    header = _pread_exact(descriptor, offset, MACHO64_HEADER_SIZE, size + offset)
+    byte_order = _macho_byte_order(header[:4])
+    if byte_order is None or header[:4] != b"\xcf\xfa\xed\xfe":
+        fail("malformed 64-bit Mach-O executable")
+    (
+        cpu_type,
+        cpu_subtype,
+        file_type,
+        command_count,
+        command_size,
+        _flags,
+        _reserved,
+    ) = _unpack_native(byte_order + "IIIIIII", header[4:])
+    if cpu_type not in {0x01000007, 0x0100000C}:
+        fail("Mach-O executable has an unsupported CPU type")
+    if expected_cpu is not None and cpu_type != expected_cpu:
+        fail("Mach-O executable architecture does not match its fat entry")
+    if expected_cpu_subtype is not None and (cpu_subtype & 0x00FFFFFF) != (
+        expected_cpu_subtype & 0x00FFFFFF
+    ):
+        fail("Mach-O executable CPU subtype does not match its fat entry")
+    if file_type != 2:
+        fail("Mach-O executable is not MH_EXECUTE")
+    if command_count > MAX_NATIVE_LOAD_COMMANDS or command_size > MAX_NATIVE_TABLE_SIZE:
+        fail("Mach-O executable has an excessive load-command table")
+    if command_count == 0 or command_size < command_count * 8:
+        fail("Mach-O executable has an invalid load-command table")
+    command_start = offset + MACHO64_HEADER_SIZE
+    if command_size > size - MACHO64_HEADER_SIZE:
+        fail("Mach-O executable has an out-of-bounds load-command table")
+    cursor = command_start
+    command_end = command_start + command_size
+    executable_segments: List[Tuple[int, int]] = []
+    entry_offsets: List[int] = []
+    macos_platform_commands = 0
+    for _ in range(command_count):
+        command = _pread_exact(descriptor, cursor, 8, offset + size)
+        command_type, current_size = _unpack_native(byte_order + "II", command)
+        if current_size < 8 or current_size % 8 or current_size > command_end - cursor:
+            fail("Mach-O executable has an invalid load command")
+        if command_type == 0x19:
+            if current_size < 72:
+                fail("Mach-O executable has a short LC_SEGMENT_64")
+            segment_command = _pread_exact(descriptor, cursor, 72, offset + size)
+            (
+                _segment_command,
+                _segment_size,
+                _segment_name,
+                _virtual_address,
+                virtual_size,
+                file_offset,
+                file_bytes,
+                _maximum_protection,
+                initial_protection,
+                section_count,
+                _segment_flags,
+            ) = struct.unpack(byte_order + "II16sQQQQiiII", segment_command)
+            if (
+                section_count > MAX_NATIVE_LOAD_COMMANDS
+                or current_size != 72 + section_count * 80
+                or file_bytes > virtual_size
+            ):
+                fail("Mach-O executable has an invalid LC_SEGMENT_64")
+            _validate_native_region(file_offset, file_bytes, size)
+            if initial_protection & 0x4 and file_bytes:
+                executable_segments.append((file_offset, file_offset + file_bytes))
+        elif command_type == 0x80000028:
+            if current_size != 24:
+                fail("Mach-O executable has an invalid LC_MAIN")
+            main_command = _pread_exact(descriptor, cursor, 24, offset + size)
+            _main_command, _main_size, entry_offset, _stack_size = _unpack_native(
+                byte_order + "IIQQ", main_command
+            )
+            entry_offsets.append(entry_offset)
+        elif command_type == 0x32:
+            if current_size < 24:
+                fail("Mach-O executable has a short LC_BUILD_VERSION")
+            build_command = _pread_exact(descriptor, cursor, 24, offset + size)
+            (
+                _build_command,
+                _build_size,
+                platform,
+                _minimum_os,
+                _sdk,
+                tool_count,
+            ) = _unpack_native(byte_order + "IIIIII", build_command)
+            if (
+                platform != 1
+                or tool_count > MAX_NATIVE_LOAD_COMMANDS
+                or current_size != 24 + tool_count * 8
+            ):
+                fail("Mach-O executable is not built for macOS")
+            macos_platform_commands += 1
+        elif command_type == 0x24:
+            if current_size != 16:
+                fail("Mach-O executable has an invalid LC_VERSION_MIN_MACOSX")
+            macos_platform_commands += 1
+        elif command_type in {0x25, 0x2F, 0x30}:
+            fail("Mach-O executable targets a non-macOS Apple platform")
+        elif command_type in {
+            0x0C,
+            0x0D,
+            0x80000018,
+            0x8000001F,
+            0x20,
+            0x80000023,
+        }:
+            _validate_macho_string_command(
+                descriptor,
+                cursor,
+                current_size,
+                24,
+                offset + size,
+                byte_order,
+            )
+        elif command_type in {0x0E, 0x8000001C}:
+            _validate_macho_string_command(
+                descriptor,
+                cursor,
+                current_size,
+                12,
+                offset + size,
+                byte_order,
+            )
+        elif command_type == 0x02:
+            if current_size != 24:
+                fail("Mach-O executable has an invalid LC_SYMTAB")
+            symtab = _pread_exact(descriptor, cursor, 24, offset + size)
+            _command, _size, symbol_offset, symbol_count, string_offset, string_size = (
+                _unpack_native(byte_order + "IIIIII", symtab)
+            )
+            _validate_native_region(symbol_offset, symbol_count * 16, size)
+            _validate_native_region(string_offset, string_size, size)
+        elif command_type == 0x0B:
+            if current_size != 80:
+                fail("Mach-O executable has an invalid LC_DYSYMTAB")
+        elif command_type == 0x80000022:
+            if current_size != 48:
+                fail("Mach-O executable has an invalid LC_DYLD_INFO_ONLY")
+            dyld_info = _pread_exact(descriptor, cursor, 48, offset + size)
+            values = _unpack_native(byte_order + "IIIIIIIIIIII", dyld_info)
+            for data_offset, data_size in zip(values[2::2], values[3::2]):
+                _validate_native_region(data_offset, data_size, size)
+        elif command_type in {
+            0x1D,
+            0x1E,
+            0x26,
+            0x29,
+            0x2B,
+            0x2E,
+            0x80000033,
+            0x80000034,
+        }:
+            _validate_macho_linkedit_region(
+                descriptor,
+                cursor,
+                current_size,
+                size,
+                offset + size,
+                byte_order,
+            )
+        elif command_type == 0x1B and current_size != 24:
+            fail("Mach-O executable has an invalid LC_UUID")
+        elif command_type == 0x2A and current_size != 16:
+            fail("Mach-O executable has an invalid LC_SOURCE_VERSION")
+        elif command_type & 0x80000000:
+            fail("Mach-O executable has an unrecognized required load command")
+        cursor += current_size
+    if cursor != command_end:
+        fail("Mach-O executable has trailing load-command bytes")
+    if not executable_segments:
+        fail("Mach-O executable has no file-backed executable segment")
+    if len(entry_offsets) != 1 or not any(
+        segment_start <= entry_offsets[0] < segment_end
+        for segment_start, segment_end in executable_segments
+    ):
+        fail("Mach-O LC_MAIN entry is not in an executable segment")
+    if macos_platform_commands != 1:
+        fail("Mach-O executable must contain one macOS platform load command")
+    return cpu_type
+
+
+def _validate_macho_descriptor(descriptor: int, file_size: int) -> None:
+    if NATIVE_HOST_PLATFORM != "darwin":
+        fail("Mach-O executable is not compatible with this host")
+    magic = _pread_exact(descriptor, 0, 4, file_size)
+    if magic in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"}:
+        cpu_type = _validate_macho_thin_descriptor(descriptor, 0, file_size, None)
+        if cpu_type != native_host_cpu_type():
+            fail("Mach-O executable architecture does not match this host")
+        return
+    byte_order = _macho_byte_order(magic)
+    if byte_order is None:
+        fail("malformed Mach-O executable")
+    is_64 = magic in {b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
+    header = _pread_exact(descriptor, 0, 8, file_size)
+    architecture_count = _unpack_native(byte_order + "I", header[4:])[0]
+    if not 0 < architecture_count <= MAX_NATIVE_FAT_ARCHITECTURES:
+        fail("Mach-O executable has an invalid fat architecture count")
+    entry_size = 32 if is_64 else 20
+    table_size = architecture_count * entry_size
+    table_end = 8 + table_size
+    table = _pread_exact(descriptor, 8, table_size, file_size)
+    intervals: List[Tuple[int, int]] = []
+    host_slices: List[Tuple[int, int, int, int]] = []
+    for index in range(architecture_count):
+        entry = table[index * entry_size : (index + 1) * entry_size]
+        if is_64:
+            cpu_type, subtype, offset, size, alignment, _reserved = _unpack_native(
+                byte_order + "IIQQII", entry
+            )
+        else:
+            cpu_type, subtype, offset, size, alignment = _unpack_native(
+                byte_order + "IIIII", entry
+            )
+        if alignment > 30 or offset < table_end or size < MACHO64_HEADER_SIZE:
+            fail("Mach-O executable has an invalid fat slice")
+        if offset % (1 << alignment):
+            fail("Mach-O executable fat slice is misaligned")
+        _validate_native_region(offset, size, file_size)
+        intervals.append((offset, offset + size))
+        if cpu_type == native_host_cpu_type():
+            host_slices.append((offset, size, cpu_type, subtype))
+    for previous, current in zip(sorted(intervals), sorted(intervals)[1:]):
+        if previous[1] > current[0]:
+            fail("Mach-O executable has overlapping fat slices")
+    if not host_slices or len(host_slices) > MAX_NATIVE_HOST_SLICES:
+        fail("Mach-O executable has an invalid host-slice count")
+    for offset, size, cpu_type, cpu_subtype in host_slices:
+        _validate_macho_thin_descriptor(descriptor, offset, size, cpu_type, cpu_subtype)
+
+
+def validate_native_descriptor(descriptor: int, file_size: int) -> bool:
+    """Validate one supported native executable through an already-open FD.
+
+    False means only that the file has no recognized native magic; recognized
+    but malformed or host-incompatible binaries fail closed.
+    """
+    magic = _pread_exact(descriptor, 0, min(4, file_size), file_size)
+    if magic == b"\x7fELF":
+        _validate_elf64_descriptor(descriptor, file_size)
+        return True
+    if magic in {
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
+    }:
+        _validate_macho_descriptor(descriptor, file_size)
+        return True
+    return False
+
+
+def secure_dependency_digest(
+    path: Path,
+    label: str,
+    *,
+    require_native: bool = False,
+    expected_identity: Optional[Tuple[int, int]] = None,
+) -> str:
+    """Hash an executable by descriptor without following a replacement link."""
+    if validated_executable_path(path, label) != path:
+        fail("{} path changed before hashing".format(label))
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("secure dependency hashing is unavailable")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(str(path), flags)
+    except OSError as exc:
+        fail("cannot hash {}: {}".format(label, exc))
+    try:
+        before = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        if (
+            expected_identity is not None
+            and (
+                before.st_dev,
+                before.st_ino,
+            )
+            != expected_identity
+        ):
+            fail("{} changed before hashing: {}".format(label, path))
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid not in (os.getuid(), 0)
+            or before.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not before.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ):
+            fail("{} is not a trusted executable file: {}".format(label, path))
+        if require_native and not validate_native_descriptor(
+            descriptor, before.st_size
+        ):
+            fail("{} is not a native executable: {}".format(label, path))
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        before_identity = (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+            before.st_mode,
+            before.st_uid,
+            before.st_gid,
+            before.st_nlink,
         )
-        if stat.S_ISREG(metadata.st_mode):
-            digest.update(entry.read_bytes())
+        after_identity = (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+            after.st_mode,
+            after.st_uid,
+            after.st_gid,
+            after.st_nlink,
+        )
+        try:
+            path_metadata = os.lstat(str(path))
+        except OSError as exc:
+            fail("{} changed while hashing: {} ({})".format(label, path, exc))
+        path_identity = (
+            path_metadata.st_dev,
+            path_metadata.st_ino,
+            path_metadata.st_size,
+            path_metadata.st_mtime_ns,
+            path_metadata.st_ctime_ns,
+            path_metadata.st_mode,
+            path_metadata.st_uid,
+            path_metadata.st_gid,
+            path_metadata.st_nlink,
+        )
+        if (
+            not stat.S_ISREG(path_metadata.st_mode)
+            or before_identity != after_identity
+            or after_identity != path_identity
+        ):
+            fail("{} changed while hashing: {}".format(label, path))
+        result = digest.hexdigest()
+    finally:
+        os.close(descriptor)
+    if validated_executable_path(path, label) != path:
+        fail("{} path changed after hashing".format(label))
+    return result
+
+
+def codex_host_triple() -> Tuple[str, str]:
+    """Return the package suffix and vendor triple supported on this host."""
+    machine = os.uname().machine.lower()
+    if NATIVE_HOST_PLATFORM == "darwin":
+        if machine in {"arm64", "aarch64"}:
+            return "darwin-arm64", "aarch64-apple-darwin"
+        if machine in {"x86_64", "amd64"}:
+            return "darwin-x64", "x86_64-apple-darwin"
+    elif NATIVE_HOST_PLATFORM.startswith("linux"):
+        if machine in {"arm64", "aarch64"}:
+            return "linux-arm64", "aarch64-unknown-linux-musl"
+        if machine in {"x86_64", "amd64"}:
+            return "linux-x64", "x86_64-unknown-linux-musl"
+    fail(
+        "unsupported host for the official Codex native runtime: {} {}".format(
+            NATIVE_HOST_PLATFORM, machine
+        )
+    )
+
+
+def is_native_executable(path: Path, label: str) -> bool:
+    """Validate a native executable through a no-follow descriptor."""
+    path = validated_executable_path(path, label)
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("secure native executable validation is unavailable")
+    try:
+        descriptor = os.open(
+            str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        )
+    except OSError as exc:
+        fail("cannot inspect {}: {}".format(label, exc))
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid not in (os.getuid(), 0)
+            or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not metadata.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ):
+            fail("{} is not a trusted executable file: {}".format(label, path))
+        return validate_native_descriptor(descriptor, metadata.st_size)
+    finally:
+        os.close(descriptor)
+
+
+def _official_codex_wrapper_root(path: Path) -> Optional[Path]:
+    """Return an official package root only for its canonical npm wrapper."""
+    if path.name != "codex.js" or path.parent.name != "bin":
+        return None
+    root = path.parent.parent
+    package_json = root / "package.json"
+    try:
+        package = json.loads(package_json.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(package, dict)
+        or package.get("name") != "@openai/codex"
+        or not isinstance(package.get("bin"), dict)
+        or package["bin"].get("codex") != "bin/codex.js"
+    ):
+        return None
+    return root
+
+
+def codex_package_manager_marker(package_root: Path) -> str:
+    """Return the one package-manager marker canonical for an npm-style root."""
+    parts = package_root.parts
+    if ".pnpm" in parts:
+        return "CODEX_MANAGED_BY_PNPM"
+    for index in range(len(parts) - 2):
+        if parts[index : index + 3] == (".bun", "install", "global"):
+            return "CODEX_MANAGED_BY_BUN"
+    return "CODEX_MANAGED_BY_NPM"
+
+
+def resolve_codex_native_runtime(
+    entrypoint: str,
+) -> Tuple[str, Optional[Path], Tuple[int, int]]:
+    """Resolve the one accepted native Codex runtime without running a wrapper."""
+    path = validated_executable_path(Path(entrypoint), "codex executable")
+    if is_native_executable(path, "codex executable"):
+        return str(path), None, file_identity(path)
+
+    root = _official_codex_wrapper_root(path)
+    if root is None:
+        fail(
+            "--codex-bin must be a native Mach-O/ELF executable or the official "
+            "@openai/codex bin/codex.js wrapper"
+        )
+    package_suffix, triple = codex_host_triple()
+    optional_roots = (
+        root.parent / "codex-{}".format(package_suffix),
+        root / "node_modules" / "@openai" / "codex-{}".format(package_suffix),
+    )
+    candidates: List[Path] = []
+    seen: set[Path] = set()
+    for optional_root in optional_roots:
+        try:
+            resolved_root = optional_root.resolve(strict=True)
+        except OSError:
+            continue
+        candidate = resolved_root / "vendor" / triple / "bin" / "codex"
+        if candidate.exists():
+            resolved_candidate = validated_executable_path(
+                candidate, "official Codex native runtime"
+            )
+            if resolved_candidate not in seen:
+                seen.add(resolved_candidate)
+                candidates.append(resolved_candidate)
+    if len(candidates) > 1:
+        fail(
+            "official @openai/codex wrapper resolved multiple optional native "
+            "vendor/{}/bin/codex runtimes".format(triple)
+        )
+    if candidates:
+        native = candidates[0]
+    else:
+        fallback = root / "vendor" / triple / "bin" / "codex"
+        if not fallback.exists():
+            fail(
+                "official @openai/codex wrapper must resolve a native "
+                "vendor/{}/bin/codex runtime".format(triple)
+            )
+        native = validated_executable_path(fallback, "official Codex native runtime")
+    if not is_native_executable(native, "official Codex native runtime"):
+        fail(
+            "official Codex runtime is not a native Mach-O or ELF executable: {}".format(
+                native
+            )
+        )
+    return str(native), root, file_identity(native)
+
+
+def skill_copy_ignored(relative: Path) -> bool:
+    return "__pycache__" in relative.parts or relative.name.endswith(".pyc")
+
+
+def _read_regular_file_descriptor(descriptor: int) -> bytes:
+    chunks: List[bytes] = []
+    while True:
+        chunk = os.read(descriptor, 1024 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _collect_tree_entries(
+    directory_fd: int,
+    root: Path,
+    relative: Path,
+    label: str,
+    ignore_copy_exclusions: bool,
+    records: List[TreeRecord],
+) -> None:
+    """Collect one tree through directory descriptors without following links."""
+    for entry in sorted(os.scandir(directory_fd), key=lambda item: item.name):
+        child_relative = relative / entry.name
+        display_path = root / child_relative
+        metadata = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(metadata.st_mode):
+            fail("refusing symlink in {}: {}".format(label, display_path))
+        if ignore_copy_exclusions and skill_copy_ignored(child_relative):
+            continue
+        relative_name = str(child_relative).replace(os.sep, "/")
+        if stat.S_ISDIR(metadata.st_mode):
+            child_fd = os.open(
+                entry.name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=directory_fd,
+            )
+            try:
+                opened = os.fstat(child_fd)
+                validate_descriptor_acl(child_fd, label)
+                opened_state = stable_node_state(opened)
+                if not stat.S_ISDIR(
+                    opened.st_mode
+                ) or opened_state != stable_node_state(metadata):
+                    fail("{} changed while hashing: {}".format(label, display_path))
+                records.append(
+                    (
+                        relative_name,
+                        b"d",
+                        stat.S_IMODE(opened.st_mode),
+                        b"",
+                    )
+                )
+                _collect_tree_entries(
+                    child_fd,
+                    root,
+                    child_relative,
+                    label,
+                    ignore_copy_exclusions,
+                    records,
+                )
+                after = os.fstat(child_fd)
+                current = os.stat(
+                    entry.name, dir_fd=directory_fd, follow_symlinks=False
+                )
+                if (
+                    not stat.S_ISDIR(after.st_mode)
+                    or not stat.S_ISDIR(current.st_mode)
+                    or stable_node_state(after) != opened_state
+                    or stable_node_state(current) != opened_state
+                ):
+                    fail("{} changed while hashing: {}".format(label, display_path))
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(metadata.st_mode):
+            child_fd = os.open(
+                entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd
+            )
+            try:
+                opened = os.fstat(child_fd)
+                validate_descriptor_acl(child_fd, label)
+                opened_state = stable_node_state(opened)
+                if not stat.S_ISREG(
+                    opened.st_mode
+                ) or opened_state != stable_node_state(metadata):
+                    fail("{} changed while hashing: {}".format(label, display_path))
+                content = _read_regular_file_descriptor(child_fd)
+                after = os.fstat(child_fd)
+                current = os.stat(
+                    entry.name, dir_fd=directory_fd, follow_symlinks=False
+                )
+                if (
+                    not stat.S_ISREG(after.st_mode)
+                    or not stat.S_ISREG(current.st_mode)
+                    or stable_node_state(after) != opened_state
+                    or stable_node_state(current) != opened_state
+                ):
+                    fail("{} changed while hashing: {}".format(label, display_path))
+                records.append(
+                    (
+                        relative_name,
+                        b"f",
+                        stat.S_IMODE(after.st_mode),
+                        content,
+                    )
+                )
+            finally:
+                os.close(child_fd)
+        else:
+            fail("refusing special file in {}: {}".format(label, display_path))
+
+
+def _tree_records_fd(
+    root_fd: int,
+    display_root: Path,
+    label: str,
+    ignore_copy_exclusions: bool,
+) -> Tuple[List[TreeRecord], DescriptorState]:
+    before = os.fstat(root_fd)
+    validate_descriptor_acl(root_fd, label)
+    if not stat.S_ISDIR(before.st_mode):
+        fail("{} is not a directory: {}".format(label, display_root))
+    before_tree_state = stable_node_state(before)
+    records: List[TreeRecord] = []
+    _collect_tree_entries(
+        root_fd,
+        display_root,
+        Path(),
+        label,
+        ignore_copy_exclusions,
+        records,
+    )
+    after = os.fstat(root_fd)
+    after_tree_state = stable_node_state(after)
+    if not stat.S_ISDIR(after.st_mode) or after_tree_state != before_tree_state:
+        fail("{} changed while hashing: {}".format(label, display_root))
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    return sorted(records, key=lambda record: record[0]), after_state
+
+
+def _tree_records(
+    path: Path,
+    label: str,
+    ignore_copy_exclusions: bool,
+) -> List[TreeRecord]:
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        fail("safe tree inspection is unavailable on this platform")
+    root_fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        records, _state = _tree_records_fd(root_fd, path, label, ignore_copy_exclusions)
+    finally:
+        os.close(root_fd)
+    return records
+
+
+def _digest_tree_records(records: Sequence[TreeRecord], include_modes: bool) -> str:
+    digest = hashlib.sha256()
+    for relative, kind, mode, content in records:
+        digest.update(kind + b"\0" + relative.encode("utf-8") + b"\0")
+        if include_modes:
+            digest.update("{:04o}".format(mode).encode("ascii") + b"\0")
+        if kind == b"f":
+            digest.update(content)
     return digest.hexdigest()
+
+
+def tree_digest(
+    path: Path,
+    label: str = "skill destination",
+    ignore_copy_exclusions: bool = False,
+) -> str:
+    """Return a stable digest of copied skill contents and file modes."""
+    return _digest_tree_records(
+        _tree_records(path, label, ignore_copy_exclusions), include_modes=True
+    )
+
+
+def tree_digest_fd(
+    root_fd: int,
+    display_root: Path,
+    label: str,
+    ignore_copy_exclusions: bool = False,
+) -> Tuple[str, DescriptorState]:
+    """Hash a tree without reinterpreting its root pathname."""
+    records, state = _tree_records_fd(
+        root_fd, display_root, label, ignore_copy_exclusions
+    )
+    return _digest_tree_records(records, include_modes=True), state
+
+
+def capture_skill_source_state(path: Path) -> DirectoryState:
+    if path.name != SKILL_NAME:
+        fail("skill source directory must be named {}: {}".format(SKILL_NAME, path))
+    validate_path(path, "skill source", leaf_may_be_missing=False)
+    if not path.is_dir():
+        fail("skill source is not a directory: {}".format(path))
+    identity = file_identity(path)
+    digest = tree_digest(path, "skill source", ignore_copy_exclusions=True)
+    state = (identity, digest)
+    require_skill_source_state(path, state)
+    return state
+
+
+def require_skill_source_state(path: Path, state: DirectoryState) -> None:
+    identity, expected_digest = state
+    validate_path(path, "skill source", leaf_may_be_missing=False)
+    if not path.is_dir() or not identity_matches(path, identity):
+        fail("skill source changed after preflight; retry")
+    if tree_digest(
+        path, "skill source", ignore_copy_exclusions=True
+    ) != expected_digest or not identity_matches(path, identity):
+        fail("skill source changed after preflight; retry")
+
+
+def read_preflighted_skill_source_file(
+    path: Path, relative: Path, state: DirectoryState
+) -> bytes:
+    """Read a regular source file from the exact preflighted, no-link tree."""
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        fail("invalid relative skill source file: {}".format(relative))
+    identity, expected_digest = state
+    validate_path(path, "skill source", leaf_may_be_missing=False)
+    if not identity_matches(path, identity):
+        fail("skill source changed after preflight; retry")
+    records = _tree_records(path, "skill source", ignore_copy_exclusions=True)
+    if _digest_tree_records(records, include_modes=True) != expected_digest:
+        fail("skill source changed after preflight; retry")
+    relative_name = str(relative).replace(os.sep, "/")
+    matches = [
+        content
+        for name, kind, _mode, content in records
+        if name == relative_name and kind == b"f"
+    ]
+    if len(matches) != 1 or not identity_matches(path, identity):
+        fail("runtime manager source is missing or changed: {}".format(path / relative))
+    return matches[0]
+
+
+def _copy_skill_directory(
+    source_fd: int,
+    destination_fd: int,
+    source_root: Path,
+    relative: Path,
+) -> None:
+    entries = sorted(os.scandir(source_fd), key=lambda entry: entry.name)
+    for entry in entries:
+        child_relative = relative / entry.name
+        display_path = source_root / child_relative
+        metadata = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(metadata.st_mode):
+            fail("refusing symlink in skill source: {}".format(display_path))
+        if skill_copy_ignored(child_relative):
+            continue
+        mode = stat.S_IMODE(metadata.st_mode)
+        if stat.S_ISDIR(metadata.st_mode):
+            source_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            child_source_fd = os.open(entry.name, source_flags, dir_fd=source_fd)
+            try:
+                opened = os.fstat(child_source_fd)
+                validate_descriptor_acl(child_source_fd, "skill source")
+                if not stat.S_ISDIR(opened.st_mode) or (
+                    opened.st_dev,
+                    opened.st_ino,
+                ) != (metadata.st_dev, metadata.st_ino):
+                    fail("skill source changed while copying: {}".format(display_path))
+                try:
+                    os.mkdir(entry.name, mode=mode, dir_fd=destination_fd)
+                except FileExistsError as exc:
+                    raise SkillDestinationChangedError(
+                        "skill destination entry appeared while copying: {}".format(
+                            child_relative
+                        )
+                    ) from exc
+                try:
+                    created = os.stat(
+                        entry.name, dir_fd=destination_fd, follow_symlinks=False
+                    )
+                    child_destination_fd = os.open(
+                        entry.name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=destination_fd,
+                    )
+                except OSError as exc:
+                    raise SkillDestinationChangedError(
+                        "skill destination entry changed while opening: {}".format(
+                            child_relative
+                        )
+                    ) from exc
+                try:
+                    require_directory_child_binds_descriptor(
+                        destination_fd,
+                        entry.name,
+                        child_destination_fd,
+                        (created.st_dev, created.st_ino, created.st_ctime_ns),
+                        "skill destination directory",
+                    )
+                    os.fchmod(child_destination_fd, mode)
+                    _copy_skill_directory(
+                        child_source_fd,
+                        child_destination_fd,
+                        source_root,
+                        child_relative,
+                    )
+                    require_directory_child_binds_descriptor(
+                        destination_fd,
+                        entry.name,
+                        child_destination_fd,
+                        None,
+                        "skill destination directory",
+                    )
+                finally:
+                    os.close(child_destination_fd)
+            finally:
+                os.close(child_source_fd)
+        elif stat.S_ISREG(metadata.st_mode):
+            source_file_fd = os.open(
+                entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=source_fd
+            )
+            try:
+                opened = os.fstat(source_file_fd)
+                validate_descriptor_acl(source_file_fd, "skill source")
+                if not stat.S_ISREG(opened.st_mode) or (
+                    opened.st_dev,
+                    opened.st_ino,
+                ) != (metadata.st_dev, metadata.st_ino):
+                    fail("skill source changed while copying: {}".format(display_path))
+                try:
+                    destination_file_fd = os.open(
+                        entry.name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        mode,
+                        dir_fd=destination_fd,
+                    )
+                except OSError as exc:
+                    raise SkillDestinationChangedError(
+                        "skill destination entry appeared while copying: {}".format(
+                            child_relative
+                        )
+                    ) from exc
+                try:
+                    try:
+                        validate_descriptor_acl(
+                            destination_file_fd, "skill destination"
+                        )
+                    except RuntimeError as exc:
+                        raise SkillDestinationChangedError(
+                            "skill destination entry changed while copying: {}".format(
+                                child_relative
+                            )
+                        ) from exc
+                    os.fchmod(destination_file_fd, mode)
+                    while True:
+                        chunk = os.read(source_file_fd, 1024 * 1024)
+                        if not chunk:
+                            break
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(destination_file_fd, view)
+                            if written == 0:
+                                fail(
+                                    "could not finish copying skill source: {}".format(
+                                        display_path
+                                    )
+                                )
+                            view = view[written:]
+                    os.fsync(destination_file_fd)
+                    after = os.fstat(source_file_fd)
+                    if (after.st_dev, after.st_ino) != (
+                        metadata.st_dev,
+                        metadata.st_ino,
+                    ):
+                        fail(
+                            "skill source changed while copying: {}".format(
+                                display_path
+                            )
+                        )
+                    require_child_binds_descriptor(
+                        destination_fd,
+                        entry.name,
+                        destination_file_fd,
+                        "skill destination file",
+                    )
+                finally:
+                    os.close(destination_file_fd)
+            finally:
+                os.close(source_file_fd)
+        else:
+            fail("refusing special file in skill source: {}".format(display_path))
+
+
+def require_child_binds_descriptor(
+    directory_fd: int,
+    name: str,
+    child_fd: int,
+    label: str,
+    expected: Optional[DescriptorState] = None,
+    expected_content: Optional[bytes] = None,
+) -> DescriptorState:
+    """Require one directory entry to retain the exact open file identity."""
+    try:
+        before = os.fstat(child_fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        content = b""
+        if expected_content is not None:
+            chunks: List[bytes] = []
+            offset = 0
+            while True:
+                chunk = os.pread(child_fd, 1024 * 1024, offset)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                offset += len(chunk)
+            content = b"".join(chunks)
+        after = os.fstat(child_fd)
+        current_after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        validate_descriptor_acl(child_fd, label)
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        ) from exc
+    before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+    current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    current_after_state = (
+        current_after.st_dev,
+        current_after.st_ino,
+        current_after.st_ctime_ns,
+    )
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or not stat.S_ISREG(current.st_mode)
+        or not stat.S_ISREG(after.st_mode)
+        or before.st_uid != os.getuid()
+        or after.st_nlink != 1
+        or before_state != current_state
+        or current_state != after_state
+        or after_state != current_after_state
+        or (expected is not None and after_state != expected)
+        or (
+            expected_content is not None
+            and (after.st_size != len(expected_content) or content != expected_content)
+        )
+    ):
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        )
+    return after_state
+
+
+def require_directory_child_binds_descriptor(
+    directory_fd: int,
+    name: str,
+    child_fd: int,
+    expected: Optional[DescriptorState],
+    label: str,
+) -> DescriptorState:
+    """Require one directory entry to retain its open directory identity."""
+    try:
+        before = os.fstat(child_fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        after = os.fstat(child_fd)
+        validate_descriptor_acl(child_fd, label)
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        ) from exc
+    before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+    current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    if (
+        not stat.S_ISDIR(before.st_mode)
+        or not stat.S_ISDIR(current.st_mode)
+        or not stat.S_ISDIR(after.st_mode)
+        or before.st_uid != os.getuid()
+        or before_state != current_state
+        or current_state != after_state
+        or (expected is not None and after_state != expected)
+    ):
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        )
+    return after_state
+
+
+def unlink_exact_child_at(
+    directory_fd: int,
+    name: str,
+    child_fd: int,
+    expected: DescriptorState,
+    expected_content: bytes,
+) -> None:
+    """Remove only the still-bound directory entry for one open child."""
+    try:
+        before = os.fstat(child_fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        chunks: List[bytes] = []
+        offset = 0
+        while True:
+            chunk = os.pread(child_fd, 1024 * 1024, offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        after = os.fstat(child_fd)
+        current_after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+        current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+        after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+        current_after_state = (
+            current_after.st_dev,
+            current_after.st_ino,
+            current_after.st_ctime_ns,
+        )
+        if (
+            stat.S_ISREG(before.st_mode)
+            and stat.S_ISREG(current.st_mode)
+            and stat.S_ISREG(after.st_mode)
+            and stat.S_ISREG(current_after.st_mode)
+            and before_state == expected
+            and current_state == expected
+            and after_state == expected
+            and current_after_state == expected
+            and after.st_size == len(expected_content)
+            and b"".join(chunks) == expected_content
+        ):
+            os.unlink(name, dir_fd=directory_fd)
+            os.fsync(directory_fd)
+    except OSError:
+        return
+
+
+def atomic_create_bytes_at(
+    directory_fd: int,
+    name: str,
+    content: bytes,
+    mode: int,
+    label: str,
+) -> Tuple[int, DescriptorState]:
+    """Create a no-clobber regular file and return its still-open descriptor."""
+    if not name or name in {".", ".."} or os.sep in name:
+        fail("invalid descriptor-relative file name")
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("safe descriptor-relative file creation is unavailable")
+    flags |= os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = -1
+    committed_state: Optional[DescriptorState] = None
+    try:
+        try:
+            descriptor = os.open(name, flags, mode, dir_fd=directory_fd)
+        except FileExistsError as exc:
+            raise SkillDestinationChangedError(
+                "{} appeared while it was created; retry".format(label)
+            ) from exc
+        metadata = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or metadata.st_nlink != 1
+        ):
+            raise SkillDestinationChangedError(
+                "{} is not a private regular file".format(label)
+            )
+        os.fchmod(descriptor, mode)
+        view = memoryview(content)
+        while view:
+            written = os.write(descriptor, view)
+            if written == 0:
+                fail("could not finish writing {}".format(label))
+            view = view[written:]
+        os.fsync(descriptor)
+        committed_state = require_child_binds_descriptor(
+            directory_fd,
+            name,
+            descriptor,
+            label,
+            expected_content=content,
+        )
+        os.fsync(directory_fd)
+        return descriptor, committed_state
+    except BaseException:
+        if descriptor >= 0:
+            if committed_state is not None:
+                unlink_exact_child_at(
+                    directory_fd,
+                    name,
+                    descriptor,
+                    committed_state,
+                    content,
+                )
+            os.close(descriptor)
+        raise
+
+
+def verified_destination_digest(
+    destination_fd: int,
+    destination: Path,
+    label: str,
+) -> Tuple[str, DescriptorState]:
+    """Convert any descriptor-tree ambiguity into a preserve-only failure."""
+    try:
+        return tree_digest_fd(destination_fd, destination, label)
+    except SkillDestinationChangedError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} changed while it was verified; retry".format(label)
+        ) from exc
+
+
+def copy_skill_tree(
+    source_root: Path,
+    destination: Path,
+    expected_source_state: DirectoryState,
+    destination_created: Optional[Callable[[Tuple[int, int]], None]] = None,
+    marker_content: Optional[bytes] = None,
+) -> Tuple[str, DescriptorState]:
+    """Copy and finalize a skill while retaining its root descriptor."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        fail("safe skill copying is unavailable on this platform")
+    require_skill_source_state(source_root, expected_source_state)
+    source_fd = os.open(str(source_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    destination_fd = -1
+    try:
+        source_metadata = os.fstat(source_fd)
+        validate_descriptor_acl(source_fd, "skill source")
+        if (source_metadata.st_dev, source_metadata.st_ino) != expected_source_state[0]:
+            fail("skill source changed after preflight; retry")
+        destination.mkdir()
+        destination_metadata = os.lstat(destination)
+        destination_identity = (
+            destination_metadata.st_dev,
+            destination_metadata.st_ino,
+        )
+        destination_fd = os.open(
+            str(destination), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+        opened_destination = os.fstat(destination_fd)
+        validate_descriptor_acl(destination_fd, "skill destination")
+        if (
+            opened_destination.st_dev,
+            opened_destination.st_ino,
+        ) != destination_identity or (
+            opened_destination.st_ctime_ns != destination_metadata.st_ctime_ns
+        ):
+            raise SkillDestinationChangedError(
+                "skill destination changed while starting copy; retry"
+            )
+        if destination_created is not None:
+            destination_created(destination_identity)
+        os.fchmod(destination_fd, stat.S_IMODE(source_metadata.st_mode))
+        _copy_skill_directory(source_fd, destination_fd, source_root, Path())
+        require_skill_source_state(source_root, expected_source_state)
+        copied_digest, copied_state = verified_destination_digest(
+            destination_fd, destination, "copied skill"
+        )
+        if copied_digest != expected_source_state[1]:
+            raise SkillDestinationChangedError(
+                "copied skill does not match the preflighted source; retry"
+            )
+        require_path_binds_descriptor(
+            destination,
+            destination_fd,
+            copied_state,
+            "skill destination",
+        )
+        if marker_content is None:
+            return copied_digest, copied_state
+
+        marker_name = ".codex-tmux-session-manager-installed"
+        marker_fd, marker_state = atomic_create_bytes_at(
+            destination_fd, marker_name, marker_content, 0o600, "skill marker"
+        )
+        marker_committed = False
+        try:
+            require_child_binds_descriptor(
+                destination_fd,
+                marker_name,
+                marker_fd,
+                "skill marker",
+                marker_state,
+                marker_content,
+            )
+            require_path_binds_descriptor(
+                destination, destination_fd, None, "skill destination"
+            )
+            final_digest, final_state = verified_destination_digest(
+                destination_fd, destination, "installed skill"
+            )
+            require_child_binds_descriptor(
+                destination_fd,
+                marker_name,
+                marker_fd,
+                "skill marker",
+                marker_state,
+                marker_content,
+            )
+            require_path_binds_descriptor(
+                destination,
+                destination_fd,
+                final_state,
+                "skill destination",
+            )
+            marker_committed = True
+            return final_digest, final_state
+        finally:
+            if not marker_committed:
+                unlink_exact_child_at(
+                    destination_fd,
+                    marker_name,
+                    marker_fd,
+                    marker_state,
+                    marker_content,
+                )
+            os.close(marker_fd)
+    finally:
+        if destination_fd >= 0:
+            os.close(destination_fd)
+        os.close(source_fd)
 
 
 def legacy_manager_digests() -> set[str]:
@@ -1049,17 +2753,9 @@ def legacy_manager_digests() -> set[str]:
 
 def legacy_skill_digest(path: Path) -> str:
     """Digest the immutable legacy tree without trusting checkout file modes."""
-    digest = hashlib.sha256()
-    for entry in sorted(path.rglob("*"), key=lambda item: str(item.relative_to(path))):
-        relative = str(entry.relative_to(path)).replace(os.sep, "/")
-        metadata = os.lstat(str(entry))
-        if stat.S_ISLNK(metadata.st_mode):
-            fail("refusing symlink in skill destination: {}".format(entry))
-        kind = b"d" if stat.S_ISDIR(metadata.st_mode) else b"f"
-        digest.update(kind + b"\0" + relative.encode("utf-8") + b"\0")
-        if stat.S_ISREG(metadata.st_mode):
-            digest.update(entry.read_bytes())
-    return digest.hexdigest()
+    return _digest_tree_records(
+        _tree_records(path, "skill destination", False), include_modes=False
+    )
 
 
 def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
@@ -1086,6 +2782,7 @@ def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
         "shell_rc_backup_sha256",
         "shell_rc_created",
         "python_binary",
+        "dependency_hashes",
     }
     if set(config) - required - optional or not required.issubset(config):
         fail("installer refuses malformed schema v2 config")
@@ -1116,9 +2813,15 @@ def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
         r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", cast(str, config["session_prefix"])
     ):
         fail("installer refuses malformed schema v2 config")
-    if config["codex_launcher"] != str(config_dir / "codex_launcher.sh"):
+    if config["codex_launcher"] != str(
+        config_dir.resolve(strict=False) / "codex_launcher.sh"
+    ):
         fail("installer refuses malformed schema v2 config")
-    if "python_binary" in config and (
+    has_python_binary = "python_binary" in config
+    has_dependency_hashes = "dependency_hashes" in config
+    if has_python_binary != has_dependency_hashes:
+        fail("installer refuses malformed schema v2 config")
+    if has_python_binary and (
         not isinstance(config["python_binary"], str)
         or not Path(config["python_binary"]).is_absolute()
     ):
@@ -1151,6 +2854,18 @@ def exact_v2_config(config: Dict[str, object], config_dir: Path) -> None:
         for value in hashes.values()
     ):
         fail("installer refuses malformed schema v2 config")
+    if has_dependency_hashes:
+        dependency_hashes = config.get("dependency_hashes")
+        if (
+            not isinstance(dependency_hashes, dict)
+            or set(dependency_hashes) != DEPENDENCY_HASH_KEYS
+            or any(
+                not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                for value in dependency_hashes.values()
+            )
+            or dependency_hashes["codex_launcher"] != hashes["internal_launcher"]
+        ):
+            fail("installer refuses malformed schema v2 config")
     if "default_directory" in config and not isinstance(
         config["default_directory"], str
     ):
@@ -1417,7 +3132,13 @@ def load_existing_config(path: Path, force: bool) -> Dict[str, object]:
 
 
 def skill_destination(codex_home: Path, source_root: Path) -> Path:
-    return codex_home / "skills" / source_root.name
+    if source_root.name != SKILL_NAME:
+        fail(
+            "skill source directory must be named {}: {}".format(
+                SKILL_NAME, source_root
+            )
+        )
+    return codex_home / "skills" / SKILL_NAME
 
 
 def ensure_skill_replaceable(
@@ -1460,20 +3181,26 @@ def install_skill(
     destination: Path,
     manager_id: str,
     dry_run: bool,
+    source_state: DirectoryState,
     rollback: Optional[Rollback] = None,
     expected_state: Optional[DirectoryState] = None,
-) -> None:
+) -> Optional[str]:
+    require_skill_source_state(source_root, source_state)
     if destination == source_root:
         print(
-            "skill source is already installed at {}; skipping copy".format(destination)
+            terminal_safe(
+                "skill source is already installed at {}; skipping copy".format(
+                    destination
+                )
+            )
         )
-        return
+        return None
     if dry_run:
         require_optional_directory_state(
             destination, expected_state, "skill destination"
         )
-        print("would install skill to {}".format(destination))
-        return
+        print(terminal_safe("would install skill to {}".format(destination)))
+        return None
     ensure_directory(destination.parent, "CODEX_HOME/skills")
     require_optional_directory_state(destination, expected_state, "skill destination")
     if expected_state is not None:
@@ -1485,24 +3212,38 @@ def install_skill(
             rollback.register_deleted(destination)
     else:
         require_optional_directory_state(destination, None, "skill destination")
+    destination_opened = False
+
+    def register_created(identity: Tuple[int, int]) -> None:
+        nonlocal destination_opened
+        destination_opened = True
+        if rollback is not None:
+            rollback.register_created(destination, identity)
+
     try:
-        shutil.copytree(
+        installed_digest, final_state = copy_skill_tree(
             source_root,
             destination,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            source_state,
+            register_created if rollback is not None else None,
+            "{}\n".format(scoped_marker(TOOL, manager_id)).encode("utf-8"),
         )
     except BaseException:
-        if rollback is not None and destination.exists():
-            rollback.register_created(destination, file_identity(destination))
+        if rollback is not None and destination_opened:
+            rollback.preserve(destination)
         raise
     if rollback is not None:
-        rollback.register_created(destination, file_identity(destination))
-    atomic_create_bytes(
-        destination / ".codex-tmux-session-manager-installed",
-        "{}\n".format(scoped_marker(TOOL, manager_id)).encode("utf-8"),
-        0o600,
-        "skill marker",
-    )
+        rollback.register_created(
+            destination,
+            (final_state[0], final_state[1]),
+            ctime_ns=final_state[2],
+        )
+        # Once a descriptor-verified skill tree has been published, a later
+        # transaction failure cannot prove that no nested entry was edited by
+        # another process. Preserve the tree and retain recovery data instead
+        # of recursively deleting potentially foreign content.
+        rollback.preserve(destination)
+    return installed_digest
 
 
 def account_identity(codex_home: Path, config_dir: Path) -> Dict[str, object]:
@@ -1537,6 +3278,7 @@ def validate_managed_path_layout(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    require_supported_python()
     args = parser().parse_args(argv)
     if args.default_dir and not args.default_dir.expanduser().is_dir():
         fail("--default-dir is not a directory: {}".format(args.default_dir))
@@ -1546,18 +3288,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fail("refusing broad --default-dir path: {}".format(default_directory))
 
     script_dir = Path(__file__).resolve().parent
+    skill_source_root = script_dir.parent
+    skill_source_state = capture_skill_source_state(skill_source_root)
     source = script_dir / "codex_tmux.py"
-    if not source.is_file():
-        fail("runtime manager source is missing: {}".format(source))
-    python_path = Path(sys.executable).resolve()
-    if not python_path.is_file() or not os.access(str(python_path), os.X_OK):
-        fail(
-            "running Python interpreter is not an executable file: {}".format(
-                python_path
-            )
-        )
+    source_content = read_preflighted_skill_source_file(
+        skill_source_root, Path("scripts") / "codex_tmux.py", skill_source_state
+    )
+    try:
+        source_text = source_content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        fail("runtime manager source is not UTF-8: {} ({})".format(source, exc))
+    python_path = validated_executable_path(
+        Path(sys.executable), "running Python interpreter"
+    )
     python_bin = str(python_path)
-    codex_bin = executable(args.codex_bin, "codex")
+    # Preserve this original entrypoint solely while authenticating an exact
+    # v1 image.  New artifacts must never retain a script/wrapper runtime.
+    original_codex_bin = executable(args.codex_bin, "codex")
     tmux_bin = executable(args.tmux_bin, "tmux")
     require_supported_tmux(tmux_bin)
     config_dir = lexical_path(args.config_dir or default_config_dir(), "--config-dir")
@@ -1727,7 +3474,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 rc_path,
                 bin_dir,
                 codex_home,
-                codex_bin,
+                original_codex_bin,
                 args.install_skill,
             )
             if not v1_artifacts_proven:
@@ -1794,7 +3541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             )
         if any(
-            paths_same(Path(codex_bin), managed_path)
+            paths_same(Path(original_codex_bin), managed_path)
             for managed_path in (
                 shim_path,
                 data_path,
@@ -1805,6 +3552,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fail(
                 "--codex-bin must point to the official Codex executable, not this manager"
             )
+
+        codex_bin, codex_package_root, codex_native_identity = (
+            resolve_codex_native_runtime(original_codex_bin)
+        )
 
         targets: Tuple[Tuple[Path, str, str], ...] = (
             (data_path, scoped_marker(MANAGER_MARKER, manager_id), "manager data"),
@@ -1876,8 +3627,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     skill_path, skill_state, "skill destination"
                 )
 
-        manager = manager_payload(source, manager_id)
-        shim = '#!/bin/sh\n{}\nexec {} {} --config {} "$@"\n'.format(
+        manager = manager_payload(source_text, manager_id)
+        shim = '#!/bin/sh\n{}\nexec {} -I {} --config {} "$@"\n'.format(
             scoped_marker(SHIM_MARKER, manager_id),
             shell_quote(python_bin),
             shell_quote(str(data_path)),
@@ -1887,8 +3638,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "#!/bin/sh",
             scoped_marker(LAUNCHER_MARKER, manager_id),
             "export CODEX_HOME={}".format(shell_quote(str(codex_home))),
-            'exec {} "$@"'.format(shell_quote(codex_bin)),
         ]
+        # A wrapper may have set one or more management hints.  The pinned
+        # native runtime must inherit none of them.  npm installs receive only
+        # the canonical package-root hint and one explicit npm marker.
+        launcher_lines.extend(
+            [
+                "unset CODEX_MANAGED_PACKAGE_ROOT",
+                "unset CODEX_MANAGED_BY_NPM CODEX_MANAGED_BY_PNPM CODEX_MANAGED_BY_BUN",
+            ]
+        )
+        if codex_package_root is not None:
+            codex_package_marker = codex_package_manager_marker(codex_package_root)
+            launcher_lines.extend(
+                [
+                    "export CODEX_MANAGED_PACKAGE_ROOT={}".format(
+                        shell_quote(str(codex_package_root))
+                    ),
+                    "export {}=1".format(codex_package_marker),
+                ]
+            )
+        launcher_lines.append('exec {} "$@"'.format(shell_quote(codex_bin)))
         internal_launcher = "\n".join(launcher_lines) + "\n"
         artifact_hashes: Dict[str, str] = {
             "manager": content_digest(manager),
@@ -1897,6 +3667,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         if alias_enabled:
             artifact_hashes["raw_launcher"] = content_digest(internal_launcher)
+        dependency_hashes = {
+            "python_binary": secure_dependency_digest(
+                python_path, "running Python interpreter"
+            ),
+            "tmux_binary": secure_dependency_digest(Path(tmux_bin), "tmux executable"),
+            "codex_binary": secure_dependency_digest(
+                Path(codex_bin),
+                "codex executable",
+                require_native=True,
+                expected_identity=codex_native_identity,
+            ),
+            "codex_launcher": artifact_hashes["internal_launcher"],
+        }
         rc_new = updated_rc_bytes(
             existing_rc,
             managed_block(bin_dir, manager_id),
@@ -1976,6 +3759,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "shell_rc_block_format": SHELL_RC_BLOCK_FORMAT,
             "shell_rc_created": rc_created,
             "artifact_hashes": artifact_hashes,
+            "dependency_hashes": dependency_hashes,
         }
         if alias_enabled and rc_changes and rc_existed:
             config["shell_rc_backup_sha256"] = bytes_digest(existing_rc)
@@ -2003,18 +3787,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if backup_state is not None:
             require_file_state(backup_path, backup_state, "shell startup backup")
         if args.dry_run:
-            print("would write manager data to {}".format(data_path))
-            print("would write Codex launcher to {}".format(internal_launcher_path))
-            print("would write shim to {}".format(shim_path))
+            print(terminal_safe("would write manager data to {}".format(data_path)))
+            print(
+                terminal_safe(
+                    "would write Codex launcher to {}".format(internal_launcher_path)
+                )
+            )
+            print(terminal_safe("would write shim to {}".format(shim_path)))
             if alias_enabled:
-                print("would write raw Codex launcher to {}".format(launcher_path))
-            print("would write config to {}".format(config_path))
+                print(
+                    terminal_safe(
+                        "would write raw Codex launcher to {}".format(launcher_path)
+                    )
+                )
+            print(terminal_safe("would write config to {}".format(config_path)))
             if skill_path is not None:
                 install_skill(
-                    script_dir.parent,
+                    skill_source_root,
                     skill_path,
                     manager_id,
                     True,
+                    skill_source_state,
                     expected_state=skill_state,
                 )
         else:
@@ -2136,15 +3929,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     backup_state,
                 )
                 if skill_path is not None:
-                    install_skill(
-                        script_dir.parent,
+                    installed_skill_digest = install_skill(
+                        skill_source_root,
                         skill_path,
                         manager_id,
                         False,
+                        skill_source_state,
                         rollback,
                         skill_state,
                     )
-                    config["skill_tree_sha256"] = tree_digest(skill_path)
+                    if installed_skill_digest is None:
+                        fail("installed skill digest is unavailable")
+                    config["skill_tree_sha256"] = installed_skill_digest
                     config_content = (
                         json.dumps(config, indent=2, sort_keys=True) + "\n"
                     ).encode("utf-8")
@@ -2183,8 +3979,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 backup_state,
             )
         print(
-            "{} complete; source file {}".format(
-                "dry run" if args.dry_run else "installation", source
+            terminal_safe(
+                "{} complete; source file {}".format(
+                    "dry run" if args.dry_run else "installation", source
+                )
             )
         )
     return 0
@@ -2193,6 +3991,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except RuntimeError as exc:
-        print("error: {}".format(exc), file=sys.stderr)
+    except Exception as exc:
+        print(terminal_safe("error: {}".format(exc)), file=sys.stderr)
         raise SystemExit(2)
