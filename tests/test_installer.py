@@ -2762,15 +2762,25 @@ class InstallerTestMixin:
             mock.patch.object(installer.os, "open", side_effect=replace_before_open),
             mock.patch.dict(os.environ, self.environment, clear=False),
         ):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(
+                RuntimeError, "rollback incomplete.*concurrently created path preserved"
+            ) as failure:
                 installer.main(self.installer_arguments("--install-skill"))
 
         self.assertTrue(raced)
         self.assertEqual(outside.read_bytes(), b"synthetic race outside content\n")
         self.assertFalse(self.config_dir.exists())
         self.assertFalse(self.bin_dir.exists())
-        self.assertFalse(self.codex_home.exists())
+        self.assertTrue(skill_destination.is_dir())
+        self.assertFalse((skill_destination / "SKILL.md").exists())
         self.assertFalse(self.rc_path.exists())
+        recovery = Path(
+            str(failure.exception)
+            .split("recovery backup retained at ", 1)[1]
+            .split(":", 1)[0]
+        )
+        self.assertTrue(recovery.is_dir())
+        shutil.rmtree(recovery)
 
     def _test_skill_source_hash_race_fails_before_any_mutation(self) -> None:
         copied_skill = self.root / "hash-raced" / "setup-codex-tmux-sessions"
@@ -3159,7 +3169,9 @@ class InstallerTestMixin:
         self.assertIn("manager data is modified or foreign", result.stderr)
         self.assertEqual(self._owned_snapshot(), before)
 
-    def _test_late_skill_failure_rolls_back_every_created_destination(self) -> None:
+    def _test_late_skill_failure_preserves_destination_and_other_rollbacks(
+        self,
+    ) -> None:
         spec = importlib.util.spec_from_file_location("installer_under_test", INSTALL)
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)
@@ -3176,6 +3188,7 @@ class InstallerTestMixin:
             destination: object,
             source_state: object,
             destination_created: object = None,
+            marker_content: object = None,
         ) -> None:
             source_path = Path(os.path.realpath(str(source)))
             destination_path = Path(os.path.realpath(str(destination)))
@@ -3195,38 +3208,66 @@ class InstallerTestMixin:
             ),
             mock.patch.dict(os.environ, self.environment, clear=False),
         ):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(
+                RuntimeError, "rollback incomplete.*concurrently created path preserved"
+            ) as first_failure:
                 installer.main(args)
 
         self.assertFalse(self.config_dir.exists())
         self.assertFalse(self.bin_dir.exists())
-        self.assertFalse(self.codex_home.exists())
         self.assertFalse(self.rc_path.exists())
+        self.assertEqual((skill / "partial").read_bytes(), b"partial copy\n")
+        recovery_prefix = "recovery backup retained at "
+        first_recovery = Path(
+            str(first_failure.exception).split(recovery_prefix, 1)[1].split(":", 1)[0]
+        )
+        self.assertTrue(first_recovery.is_dir())
+        shutil.rmtree(first_recovery)
+        shutil.rmtree(self.codex_home)
 
         self.install("--install-skill")
-
-        def tree_snapshot() -> dict[Path, tuple[str, int, bytes]]:
-            return {
-                path.relative_to(skill): (
-                    "directory" if path.is_dir() else "file",
-                    stat.S_IMODE(path.stat().st_mode),
-                    b"" if path.is_dir() else path.read_bytes(),
-                )
-                for path in (skill, *sorted(skill.rglob("*")))
-            }
-
         owned_before = self._owned_snapshot()
-        skill_before = tree_snapshot()
+        original_write_file_state = installer.write_file_state
+        sentinel = skill / "agents" / "late-concurrent-owner"
+        config_writes = 0
+
+        def fail_after_skill_publication(
+            path: Path,
+            content: bytes,
+            mode: int,
+            label: str,
+            state: object,
+        ) -> object:
+            nonlocal config_writes
+            if label == "config":
+                config_writes += 1
+                if config_writes == 2:
+                    sentinel.write_bytes(b"preserve late nested change\n")
+                    raise OSError("injected post-publication config failure")
+            return original_write_file_state(path, content, mode, label, state)
+
         with (
             mock.patch.object(
-                installer, "copy_skill_tree", side_effect=partial_skill_copy
+                installer,
+                "write_file_state",
+                side_effect=fail_after_skill_publication,
             ),
             mock.patch.dict(os.environ, self.environment, clear=False),
         ):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(
+                RuntimeError, "rollback incomplete.*concurrently changed path preserved"
+            ) as late_failure:
                 installer.main(args)
+        self.assertEqual(config_writes, 2)
         self.assertEqual(self._owned_snapshot(), owned_before)
-        self.assertEqual(tree_snapshot(), skill_before)
+        self.assertEqual(sentinel.read_bytes(), b"preserve late nested change\n")
+        self.assertTrue((skill / ".codex-tmux-session-manager-installed").is_file())
+        late_recovery = Path(
+            str(late_failure.exception).split(recovery_prefix, 1)[1].split(":", 1)[0]
+        )
+        self.assertTrue(late_recovery.is_dir())
+        self.assertTrue(any(late_recovery.rglob("SKILL.md")))
+        shutil.rmtree(late_recovery)
 
     def _test_skill_copy_race_winner_is_preserved(self) -> None:
         spec = importlib.util.spec_from_file_location("installer_skill_race", INSTALL)
@@ -3243,6 +3284,7 @@ class InstallerTestMixin:
             destination: object,
             source_state: object,
             destination_created: object = None,
+            marker_content: object = None,
         ) -> None:
             self.assertIsNotNone(destination_created)
             destination_path = Path(str(destination))
@@ -3291,9 +3333,14 @@ class InstallerTestMixin:
             nonlocal replaced
             if not replaced and Path(str(path)) == skill and skill.is_dir():
                 replaced = True
-                shutil.rmtree(skill)
-                skill.mkdir()
+                before = os.lstat(skill)
                 winner.write_bytes(b"preserve replacement\n")
+                skill.chmod(stat.S_IMODE(before.st_mode) ^ stat.S_IWUSR)
+                after = os.lstat(skill)
+                self.assertEqual(
+                    (after.st_dev, after.st_ino), (before.st_dev, before.st_ino)
+                )
+                self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
             if dir_fd is None:
                 return original_open(path, flags, mode)
             return original_open(path, flags, mode, dir_fd=dir_fd)
@@ -3311,6 +3358,486 @@ class InstallerTestMixin:
 
         self.assertTrue(replaced)
         self.assertEqual(winner.read_bytes(), b"preserve replacement\n")
+        self.assertFalse((self.config_dir / "config.json").exists())
+        self.assertFalse((self.bin_dir / "codex-tmux").exists())
+
+    def _test_skill_copy_post_open_identical_replacement_is_preserved(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_skill_post_open_race", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments("--install-skill")
+        skill = Path(
+            os.path.realpath(self.codex_home / "skills" / "setup-codex-tmux-sessions")
+        )
+        displaced = skill.with_name(skill.name + "-displaced")
+        original_digest = installer.verified_destination_digest
+        replaced = False
+
+        def replace_after_descriptor_digest(
+            destination_fd: int, destination: Path, label: str
+        ) -> object:
+            nonlocal replaced
+            result = original_digest(destination_fd, destination, label)
+            if label == "copied skill" and not replaced:
+                replaced = True
+                os.rename(skill, displaced)
+                shutil.copytree(displaced, skill)
+                self.assertEqual(
+                    installer.tree_digest(skill), installer.tree_digest(displaced)
+                )
+            return result
+
+        with (
+            mock.patch.object(
+                installer,
+                "verified_destination_digest",
+                side_effect=replace_after_descriptor_digest,
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "concurrently created path preserved"
+            ):
+                installer.main(args)
+
+        self.assertTrue(replaced)
+        self.assertTrue(skill.is_dir())
+        self.assertFalse((skill / ".codex-tmux-session-manager-installed").exists())
+        self.assertFalse((self.config_dir / "config.json").exists())
+        self.assertFalse((self.bin_dir / "codex-tmux").exists())
+
+    def _test_skill_copy_post_open_special_file_is_preserved(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo is required for the special-file race test")
+        spec = importlib.util.spec_from_file_location(
+            "installer_skill_special_file_race", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments("--install-skill")
+        skill = Path(
+            os.path.realpath(self.codex_home / "skills" / "setup-codex-tmux-sessions")
+        )
+        fifo = skill / "concurrent-fifo"
+        original_digest = installer.verified_destination_digest
+        injected = False
+
+        def add_special_file(
+            destination_fd: int, destination: Path, label: str
+        ) -> object:
+            nonlocal injected
+            if label == "copied skill" and not injected:
+                injected = True
+                os.mkfifo(fifo)
+            return original_digest(destination_fd, destination, label)
+
+        with (
+            mock.patch.object(
+                installer,
+                "verified_destination_digest",
+                side_effect=add_special_file,
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "concurrently created path preserved"
+            ):
+                installer.main(args)
+
+        self.assertTrue(injected)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(fifo).st_mode))
+        self.assertFalse((skill / ".codex-tmux-session-manager-installed").exists())
+        self.assertFalse((self.config_dir / "config.json").exists())
+
+    def _test_skill_copy_post_open_digest_error_is_preserved(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_skill_digest_error_race", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments("--install-skill")
+        skill = Path(
+            os.path.realpath(self.codex_home / "skills" / "setup-codex-tmux-sessions")
+        )
+        sentinel = skill / "concurrent-digest-error"
+        original_digest = installer.tree_digest_fd
+        injected = False
+
+        def fail_destination_digest(
+            root_fd: int,
+            display_root: Path,
+            label: str,
+            ignore_copy_exclusions: bool = False,
+        ) -> object:
+            nonlocal injected
+            if label == "copied skill" and not injected:
+                injected = True
+                sentinel.write_bytes(b"preserve generic digest failure\n")
+                raise OSError("injected descriptor digest failure")
+            return original_digest(root_fd, display_root, label, ignore_copy_exclusions)
+
+        with (
+            mock.patch.object(
+                installer, "tree_digest_fd", side_effect=fail_destination_digest
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "concurrently created path preserved"
+            ):
+                installer.main(args)
+
+        self.assertTrue(injected)
+        self.assertEqual(sentinel.read_bytes(), b"preserve generic digest failure\n")
+        self.assertFalse((skill / ".codex-tmux-session-manager-installed").exists())
+        self.assertFalse((self.config_dir / "config.json").exists())
+
+    def _test_skill_marker_collision_is_preserved(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_skill_marker_collision", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments("--install-skill")
+        skill = Path(
+            os.path.realpath(self.codex_home / "skills" / "setup-codex-tmux-sessions")
+        )
+        marker_name = ".codex-tmux-session-manager-installed"
+        marker = skill / marker_name
+        sentinel = b"preserve concurrent marker\n"
+        original_open = installer.os.open
+        injected = False
+
+        def collide_with_marker(
+            path: object,
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: object = None,
+        ) -> int:
+            nonlocal injected
+            if (
+                not injected
+                and str(path) == marker_name
+                and dir_fd is not None
+                and flags & os.O_EXCL
+            ):
+                injected = True
+                sentinel_fd = original_open(
+                    marker_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    os.write(sentinel_fd, sentinel)
+                    os.fsync(sentinel_fd)
+                finally:
+                    os.close(sentinel_fd)
+            if dir_fd is None:
+                return original_open(path, flags, mode)
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+        with (
+            mock.patch.object(installer.os, "open", side_effect=collide_with_marker),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "concurrently created path preserved"
+            ):
+                installer.main(args)
+
+        self.assertTrue(injected)
+        self.assertEqual(marker.read_bytes(), sentinel)
+        self.assertFalse((self.config_dir / "config.json").exists())
+        self.assertFalse((self.bin_dir / "codex-tmux").exists())
+
+    def _test_skill_marker_in_place_change_is_preserved(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_skill_marker_change", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments("--install-skill")
+        skill = Path(
+            os.path.realpath(self.codex_home / "skills" / "setup-codex-tmux-sessions")
+        )
+        marker = skill / ".codex-tmux-session-manager-installed"
+        sentinel = b"preserve in-place marker change\n"
+        original_require = installer.require_child_binds_descriptor
+        marker_checks = 0
+
+        def change_marker_before_revalidation(
+            directory_fd: int,
+            name: str,
+            child_fd: int,
+            label: str,
+            expected: object = None,
+            expected_content: object = None,
+        ) -> object:
+            nonlocal marker_checks
+            if label == "skill marker":
+                marker_checks += 1
+                if marker_checks == 2:
+                    before = os.lstat(marker)
+                    marker.write_bytes(sentinel)
+                    after = os.lstat(marker)
+                    self.assertEqual(
+                        (after.st_dev, after.st_ino),
+                        (before.st_dev, before.st_ino),
+                    )
+            return original_require(
+                directory_fd,
+                name,
+                child_fd,
+                label,
+                expected,
+                expected_content,
+            )
+
+        with (
+            mock.patch.object(
+                installer,
+                "require_child_binds_descriptor",
+                side_effect=change_marker_before_revalidation,
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "concurrently created path preserved"
+            ):
+                installer.main(args)
+
+        self.assertGreaterEqual(marker_checks, 2)
+        self.assertEqual(marker.read_bytes(), sentinel)
+        self.assertFalse((self.config_dir / "config.json").exists())
+        self.assertFalse((self.bin_dir / "codex-tmux").exists())
+
+    def _test_tree_digest_rejects_in_place_file_change(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_tree_file_change", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        tree = self.root / "descriptor-tree-file-change"
+        tree.mkdir()
+        target = tree / "payload"
+        target.write_bytes(b"before\n")
+        tree_fd = os.open(tree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        original_read = installer._read_regular_file_descriptor
+        changed = False
+
+        def change_after_read(descriptor: int) -> bytes:
+            nonlocal changed
+            content = original_read(descriptor)
+            if not changed:
+                changed = True
+                target.write_bytes(b"after\n")
+            return content
+
+        try:
+            with mock.patch.object(
+                installer,
+                "_read_regular_file_descriptor",
+                side_effect=change_after_read,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "changed while hashing"):
+                    installer.tree_digest_fd(tree_fd, tree, "test tree")
+        finally:
+            os.close(tree_fd)
+        self.assertTrue(changed)
+
+    def _test_tree_digest_rejects_nested_directory_change(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_tree_directory_change", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        tree = self.root / "descriptor-tree-directory-change"
+        nested = tree / "nested"
+        nested.mkdir(parents=True)
+        (nested / "payload").write_bytes(b"stable\n")
+        sentinel = nested / "concurrent-entry"
+        tree_fd = os.open(tree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        original_collect = installer._collect_tree_entries
+        changed = False
+
+        def change_after_nested_walk(
+            directory_fd: int,
+            root: Path,
+            relative: Path,
+            label: str,
+            ignore_copy_exclusions: bool,
+            records: object,
+        ) -> None:
+            nonlocal changed
+            original_collect(
+                directory_fd,
+                root,
+                relative,
+                label,
+                ignore_copy_exclusions,
+                records,
+            )
+            if relative == Path("nested") and not changed:
+                changed = True
+                sentinel.write_bytes(b"concurrent nested change\n")
+
+        try:
+            with mock.patch.object(
+                installer,
+                "_collect_tree_entries",
+                side_effect=change_after_nested_walk,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "changed while hashing"):
+                    installer.tree_digest_fd(tree_fd, tree, "test tree")
+        finally:
+            os.close(tree_fd)
+        self.assertTrue(changed)
+        self.assertTrue(sentinel.is_file())
+
+    def _test_skill_nested_directory_collision_is_preserved(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_skill_directory_collision", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments("--install-skill")
+        skill = Path(
+            os.path.realpath(self.codex_home / "skills" / "setup-codex-tmux-sessions")
+        )
+        sentinel_name = "concurrent-directory-owner"
+        sentinel = skill / "agents" / sentinel_name
+        original_mkdir = installer.os.mkdir
+        original_open = installer.os.open
+        injected = False
+
+        def collide_with_directory(
+            path: object,
+            mode: int = 0o777,
+            *,
+            dir_fd: object = None,
+        ) -> None:
+            nonlocal injected
+            if not injected and str(path) == "agents" and dir_fd is not None:
+                injected = True
+                original_mkdir(path, mode, dir_fd=dir_fd)
+                child_fd = original_open(
+                    path,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    sentinel_fd = original_open(
+                        sentinel_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=child_fd,
+                    )
+                    try:
+                        os.write(sentinel_fd, b"preserve directory collision\n")
+                        os.fsync(sentinel_fd)
+                    finally:
+                        os.close(sentinel_fd)
+                finally:
+                    os.close(child_fd)
+            if dir_fd is None:
+                original_mkdir(path, mode)
+            else:
+                original_mkdir(path, mode, dir_fd=dir_fd)
+
+        with (
+            mock.patch.object(
+                installer.os, "mkdir", side_effect=collide_with_directory
+            ),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "concurrently created path preserved"
+            ):
+                installer.main(args)
+
+        self.assertTrue(injected)
+        self.assertEqual(sentinel.read_bytes(), b"preserve directory collision\n")
+        self.assertFalse((self.config_dir / "config.json").exists())
+        self.assertFalse((self.bin_dir / "codex-tmux").exists())
+
+    def _test_skill_nested_file_collision_is_preserved(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "installer_skill_file_collision", INSTALL
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = self.installer_arguments("--install-skill")
+        skill = Path(
+            os.path.realpath(self.codex_home / "skills" / "setup-codex-tmux-sessions")
+        )
+        collision = skill / "agents" / "openai.yaml"
+        sentinel = b"preserve nested file collision\n"
+        original_open = installer.os.open
+        injected = False
+
+        def collide_with_file(
+            path: object,
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: object = None,
+        ) -> int:
+            nonlocal injected
+            if (
+                not injected
+                and str(path) == "openai.yaml"
+                and dir_fd is not None
+                and flags & os.O_EXCL
+            ):
+                injected = True
+                sentinel_fd = original_open(
+                    path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    os.write(sentinel_fd, sentinel)
+                    os.fsync(sentinel_fd)
+                finally:
+                    os.close(sentinel_fd)
+            if dir_fd is None:
+                return original_open(path, flags, mode)
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+        with (
+            mock.patch.object(installer.os, "open", side_effect=collide_with_file),
+            mock.patch.dict(os.environ, self.environment, clear=False),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "concurrently created path preserved"
+            ):
+                installer.main(args)
+
+        self.assertTrue(injected)
+        self.assertEqual(collision.read_bytes(), sentinel)
         self.assertFalse((self.config_dir / "config.json").exists())
         self.assertFalse((self.bin_dir / "codex-tmux").exists())
 
@@ -3888,14 +4415,39 @@ class InstallerTests(InstallerTestMixin, unittest.TestCase):
         InstallerTestMixin._test_v2_paths_are_immutable_and_omitted_values_reuse_config
     )
     test_v1_uninstall_rejects_nonrelease_legacy_image_without_mutation = InstallerTestMixin._test_v1_uninstall_rejects_nonrelease_legacy_image_without_mutation
-    test_late_skill_failure_rolls_back_every_created_destination = (
-        InstallerTestMixin._test_late_skill_failure_rolls_back_every_created_destination
-    )
+    test_late_skill_failure_preserves_destination_and_other_rollbacks = InstallerTestMixin._test_late_skill_failure_preserves_destination_and_other_rollbacks
     test_skill_copy_race_winner_is_preserved = (
         InstallerTestMixin._test_skill_copy_race_winner_is_preserved
     )
     test_skill_copy_replacement_before_open_is_preserved = (
         InstallerTestMixin._test_skill_copy_replacement_before_open_is_preserved
+    )
+    test_skill_copy_post_open_identical_replacement_is_preserved = (
+        InstallerTestMixin._test_skill_copy_post_open_identical_replacement_is_preserved
+    )
+    test_skill_copy_post_open_special_file_is_preserved = (
+        InstallerTestMixin._test_skill_copy_post_open_special_file_is_preserved
+    )
+    test_skill_copy_post_open_digest_error_is_preserved = (
+        InstallerTestMixin._test_skill_copy_post_open_digest_error_is_preserved
+    )
+    test_skill_marker_collision_is_preserved = (
+        InstallerTestMixin._test_skill_marker_collision_is_preserved
+    )
+    test_skill_marker_in_place_change_is_preserved = (
+        InstallerTestMixin._test_skill_marker_in_place_change_is_preserved
+    )
+    test_tree_digest_rejects_in_place_file_change = (
+        InstallerTestMixin._test_tree_digest_rejects_in_place_file_change
+    )
+    test_tree_digest_rejects_nested_directory_change = (
+        InstallerTestMixin._test_tree_digest_rejects_nested_directory_change
+    )
+    test_skill_nested_directory_collision_is_preserved = (
+        InstallerTestMixin._test_skill_nested_directory_collision_is_preserved
+    )
+    test_skill_nested_file_collision_is_preserved = (
+        InstallerTestMixin._test_skill_nested_file_collision_is_preserved
     )
     test_rollback_failure_retains_recovery_backup = (
         InstallerTestMixin._test_rollback_failure_retains_recovery_backup
@@ -3929,11 +4481,15 @@ class InstallerStopSessionsTests(InstallerTestMixin, unittest.TestCase):
                 "tmux is required for the isolated session-stop integration test"
             )
         self.socket_name = "ctm_installer_" + uuid.uuid4().hex[:16]
+        self.tmux_config = self.root / "tmux.conf"
+        self.tmux_config.write_text(
+            "set-window-option -g remain-on-exit on\n", encoding="utf-8"
+        )
         self.tmux_shim = self.root / "tmux-isolated"
         self._write_executable(
             self.tmux_shim,
-            "#!/bin/sh\nexec '{}' -L '{}' -f /dev/null \"$@\"\n".format(
-                self.tmux, self.socket_name
+            "#!/bin/sh\nexec '{}' -L '{}' -f '{}' \"$@\"\n".format(
+                self.tmux, self.socket_name, self.tmux_config
             ),
         )
         project = self.root / "project"

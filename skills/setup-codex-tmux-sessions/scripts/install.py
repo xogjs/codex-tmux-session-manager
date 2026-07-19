@@ -190,6 +190,10 @@ def fail(message: str) -> NoReturn:
     raise RuntimeError(terminal_safe(message))
 
 
+class SkillDestinationChangedError(RuntimeError):
+    """The copied skill path can no longer be proven installer-owned."""
+
+
 def descriptor_acl_error(descriptor: int) -> Optional[str]:
     """Return a fail-closed error for an unsafe macOS extended ACL."""
     if sys.platform != "darwin":
@@ -684,6 +688,56 @@ def atomic_create_bytes(
 
 FileState = Tuple[Tuple[int, int], bytes]
 DirectoryState = Tuple[Tuple[int, int], str]
+DescriptorState = Tuple[int, int, int]
+TreeRecord = Tuple[str, bytes, int, bytes]
+StableNodeState = Tuple[int, int, int, int, int, int, int, int]
+
+
+def stable_node_state(metadata: os.stat_result) -> StableNodeState:
+    """Return mutation-sensitive metadata for one opened tree entry."""
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_mode,
+        metadata.st_uid,
+        metadata.st_nlink,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def require_path_binds_descriptor(
+    path: Path,
+    descriptor: int,
+    expected: Optional[DescriptorState],
+    label: str,
+) -> DescriptorState:
+    """Prove that a canonical pathname still names one open directory."""
+    try:
+        before = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        current = os.lstat(path)
+        after = os.fstat(descriptor)
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} path no longer names the opened directory; retry".format(label)
+        ) from exc
+    before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+    current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    if (
+        not stat.S_ISDIR(before.st_mode)
+        or not stat.S_ISDIR(current.st_mode)
+        or not stat.S_ISDIR(after.st_mode)
+        or before_state != current_state
+        or current_state != after_state
+        or (expected is not None and after_state != expected)
+    ):
+        raise SkillDestinationChangedError(
+            "{} path no longer names the opened directory; retry".format(label)
+        )
+    return after_state
 
 
 def capture_file_state(path: Path, label: str) -> FileState:
@@ -785,6 +839,7 @@ class Snapshot:
         self.is_directory = is_directory
         self.original_identity = original_identity
         self.mutation_identity: Optional[Tuple[int, int]] = None
+        self.mutation_ctime_ns: Optional[int] = None
         self.deleted = False
 
 
@@ -794,6 +849,7 @@ class Rollback:
     def __init__(self) -> None:
         self._snapshots: List[Snapshot] = []
         self._created_directories: List[Tuple[Path, Tuple[int, int]]] = []
+        self._preserved_paths: set[Path] = set()
         self._temporary = Path(tempfile.mkdtemp(prefix="{}-rollback-".format(TOOL)))
         self._retain_recovery = False
 
@@ -830,16 +886,26 @@ class Rollback:
         return snapshot
 
     def register_created(
-        self, path: Path, identity: Optional[Tuple[int, int]] = None
+        self,
+        path: Path,
+        identity: Optional[Tuple[int, int]] = None,
+        ctime_ns: Optional[int] = None,
     ) -> None:
         snapshot = self._snapshot(path)
         snapshot.mutation_identity = identity or file_identity(path)
+        snapshot.mutation_ctime_ns = ctime_ns
         snapshot.deleted = False
 
     def register_deleted(self, path: Path) -> None:
         snapshot = self._snapshot(path)
         snapshot.mutation_identity = None
+        snapshot.mutation_ctime_ns = None
         snapshot.deleted = True
+
+    def preserve(self, path: Path) -> None:
+        """Never remove a path whose installer ownership became ambiguous."""
+        self._snapshot(path)
+        self._preserved_paths.add(path)
 
     def ensure_tracked_directory(
         self, path: Path, label: str, mode: int = 0o700
@@ -873,6 +939,14 @@ class Rollback:
             path = snapshot.path
             backup = snapshot.backup
             try:
+                if path in self._preserved_paths:
+                    change = (
+                        "created" if snapshot.original_identity is None else "changed"
+                    )
+                    failures.append(
+                        "{}: concurrently {} path preserved".format(path, change)
+                    )
+                    continue
                 if snapshot.mutation_identity is None and not snapshot.deleted:
                     if snapshot.original_identity is None and path.exists():
                         failures.append(
@@ -888,9 +962,18 @@ class Rollback:
                     continue
                 validate_path(path, "rollback destination")
                 if path.exists():
-                    if snapshot.mutation_identity is None or not identity_matches(
-                        path, snapshot.mutation_identity
-                    ):
+                    mutation_matches = (
+                        snapshot.mutation_identity is not None
+                        and identity_matches(path, snapshot.mutation_identity)
+                    )
+                    if mutation_matches and snapshot.mutation_ctime_ns is not None:
+                        try:
+                            mutation_matches = (
+                                os.lstat(path).st_ctime_ns == snapshot.mutation_ctime_ns
+                            )
+                        except OSError:
+                            mutation_matches = False
+                    if not mutation_matches:
                         failures.append(
                             "{}: changed by another process; preserved".format(path)
                         )
@@ -1956,7 +2039,7 @@ def _collect_tree_entries(
     relative: Path,
     label: str,
     ignore_copy_exclusions: bool,
-    records: List[Tuple[str, bytes, int, bytes]],
+    records: List[TreeRecord],
 ) -> None:
     """Collect one tree through directory descriptors without following links."""
     for entry in sorted(os.scandir(directory_fd), key=lambda item: item.name):
@@ -1977,10 +2060,10 @@ def _collect_tree_entries(
             try:
                 opened = os.fstat(child_fd)
                 validate_descriptor_acl(child_fd, label)
-                if not stat.S_ISDIR(opened.st_mode) or (
-                    opened.st_dev,
-                    opened.st_ino,
-                ) != (metadata.st_dev, metadata.st_ino):
+                opened_state = stable_node_state(opened)
+                if not stat.S_ISDIR(
+                    opened.st_mode
+                ) or opened_state != stable_node_state(metadata):
                     fail("{} changed while hashing: {}".format(label, display_path))
                 records.append(
                     (
@@ -1998,6 +2081,17 @@ def _collect_tree_entries(
                     ignore_copy_exclusions,
                     records,
                 )
+                after = os.fstat(child_fd)
+                current = os.stat(
+                    entry.name, dir_fd=directory_fd, follow_symlinks=False
+                )
+                if (
+                    not stat.S_ISDIR(after.st_mode)
+                    or not stat.S_ISDIR(current.st_mode)
+                    or stable_node_state(after) != opened_state
+                    or stable_node_state(current) != opened_state
+                ):
+                    fail("{} changed while hashing: {}".format(label, display_path))
             finally:
                 os.close(child_fd)
         elif stat.S_ISREG(metadata.st_mode):
@@ -2007,17 +2101,22 @@ def _collect_tree_entries(
             try:
                 opened = os.fstat(child_fd)
                 validate_descriptor_acl(child_fd, label)
-                if not stat.S_ISREG(opened.st_mode) or (
-                    opened.st_dev,
-                    opened.st_ino,
-                ) != (metadata.st_dev, metadata.st_ino):
+                opened_state = stable_node_state(opened)
+                if not stat.S_ISREG(
+                    opened.st_mode
+                ) or opened_state != stable_node_state(metadata):
                     fail("{} changed while hashing: {}".format(label, display_path))
                 content = _read_regular_file_descriptor(child_fd)
                 after = os.fstat(child_fd)
-                if not stat.S_ISREG(after.st_mode) or (
-                    after.st_dev,
-                    after.st_ino,
-                ) != (opened.st_dev, opened.st_ino):
+                current = os.stat(
+                    entry.name, dir_fd=directory_fd, follow_symlinks=False
+                )
+                if (
+                    not stat.S_ISREG(after.st_mode)
+                    or not stat.S_ISREG(current.st_mode)
+                    or stable_node_state(after) != opened_state
+                    or stable_node_state(current) != opened_state
+                ):
                     fail("{} changed while hashing: {}".format(label, display_path))
                 records.append(
                     (
@@ -2033,35 +2132,50 @@ def _collect_tree_entries(
             fail("refusing special file in {}: {}".format(label, display_path))
 
 
+def _tree_records_fd(
+    root_fd: int,
+    display_root: Path,
+    label: str,
+    ignore_copy_exclusions: bool,
+) -> Tuple[List[TreeRecord], DescriptorState]:
+    before = os.fstat(root_fd)
+    validate_descriptor_acl(root_fd, label)
+    if not stat.S_ISDIR(before.st_mode):
+        fail("{} is not a directory: {}".format(label, display_root))
+    before_tree_state = stable_node_state(before)
+    records: List[TreeRecord] = []
+    _collect_tree_entries(
+        root_fd,
+        display_root,
+        Path(),
+        label,
+        ignore_copy_exclusions,
+        records,
+    )
+    after = os.fstat(root_fd)
+    after_tree_state = stable_node_state(after)
+    if not stat.S_ISDIR(after.st_mode) or after_tree_state != before_tree_state:
+        fail("{} changed while hashing: {}".format(label, display_root))
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    return sorted(records, key=lambda record: record[0]), after_state
+
+
 def _tree_records(
     path: Path,
     label: str,
     ignore_copy_exclusions: bool,
-) -> List[Tuple[str, bytes, int, bytes]]:
+) -> List[TreeRecord]:
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         fail("safe tree inspection is unavailable on this platform")
     root_fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        validate_descriptor_acl(root_fd, label)
-        if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
-            fail("{} is not a directory: {}".format(label, path))
-        records: List[Tuple[str, bytes, int, bytes]] = []
-        _collect_tree_entries(
-            root_fd,
-            path,
-            Path(),
-            label,
-            ignore_copy_exclusions,
-            records,
-        )
+        records, _state = _tree_records_fd(root_fd, path, label, ignore_copy_exclusions)
     finally:
         os.close(root_fd)
-    return sorted(records, key=lambda record: record[0])
+    return records
 
 
-def _digest_tree_records(
-    records: Sequence[Tuple[str, bytes, int, bytes]], include_modes: bool
-) -> str:
+def _digest_tree_records(records: Sequence[TreeRecord], include_modes: bool) -> str:
     digest = hashlib.sha256()
     for relative, kind, mode, content in records:
         digest.update(kind + b"\0" + relative.encode("utf-8") + b"\0")
@@ -2081,6 +2195,19 @@ def tree_digest(
     return _digest_tree_records(
         _tree_records(path, label, ignore_copy_exclusions), include_modes=True
     )
+
+
+def tree_digest_fd(
+    root_fd: int,
+    display_root: Path,
+    label: str,
+    ignore_copy_exclusions: bool = False,
+) -> Tuple[str, DescriptorState]:
+    """Hash a tree without reinterpreting its root pathname."""
+    records, state = _tree_records_fd(
+        root_fd, display_root, label, ignore_copy_exclusions
+    )
+    return _digest_tree_records(records, include_modes=True), state
 
 
 def capture_skill_source_state(path: Path) -> DirectoryState:
@@ -2162,20 +2289,50 @@ def _copy_skill_directory(
                     opened.st_ino,
                 ) != (metadata.st_dev, metadata.st_ino):
                     fail("skill source changed while copying: {}".format(display_path))
-                os.mkdir(entry.name, mode=mode, dir_fd=destination_fd)
-                child_destination_fd = os.open(
-                    entry.name,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=destination_fd,
-                )
-                validate_descriptor_acl(child_destination_fd, "skill destination")
                 try:
+                    os.mkdir(entry.name, mode=mode, dir_fd=destination_fd)
+                except FileExistsError as exc:
+                    raise SkillDestinationChangedError(
+                        "skill destination entry appeared while copying: {}".format(
+                            child_relative
+                        )
+                    ) from exc
+                try:
+                    created = os.stat(
+                        entry.name, dir_fd=destination_fd, follow_symlinks=False
+                    )
+                    child_destination_fd = os.open(
+                        entry.name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=destination_fd,
+                    )
+                except OSError as exc:
+                    raise SkillDestinationChangedError(
+                        "skill destination entry changed while opening: {}".format(
+                            child_relative
+                        )
+                    ) from exc
+                try:
+                    require_directory_child_binds_descriptor(
+                        destination_fd,
+                        entry.name,
+                        child_destination_fd,
+                        (created.st_dev, created.st_ino, created.st_ctime_ns),
+                        "skill destination directory",
+                    )
                     os.fchmod(child_destination_fd, mode)
                     _copy_skill_directory(
                         child_source_fd,
                         child_destination_fd,
                         source_root,
                         child_relative,
+                    )
+                    require_directory_child_binds_descriptor(
+                        destination_fd,
+                        entry.name,
+                        child_destination_fd,
+                        None,
+                        "skill destination directory",
                     )
                 finally:
                     os.close(child_destination_fd)
@@ -2193,14 +2350,30 @@ def _copy_skill_directory(
                     opened.st_ino,
                 ) != (metadata.st_dev, metadata.st_ino):
                     fail("skill source changed while copying: {}".format(display_path))
-                destination_file_fd = os.open(
-                    entry.name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    mode,
-                    dir_fd=destination_fd,
-                )
-                validate_descriptor_acl(destination_file_fd, "skill destination")
                 try:
+                    destination_file_fd = os.open(
+                        entry.name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        mode,
+                        dir_fd=destination_fd,
+                    )
+                except OSError as exc:
+                    raise SkillDestinationChangedError(
+                        "skill destination entry appeared while copying: {}".format(
+                            child_relative
+                        )
+                    ) from exc
+                try:
+                    try:
+                        validate_descriptor_acl(
+                            destination_file_fd, "skill destination"
+                        )
+                    except RuntimeError as exc:
+                        raise SkillDestinationChangedError(
+                            "skill destination entry changed while copying: {}".format(
+                                child_relative
+                            )
+                        ) from exc
                     os.fchmod(destination_file_fd, mode)
                     while True:
                         chunk = os.read(source_file_fd, 1024 * 1024)
@@ -2227,6 +2400,12 @@ def _copy_skill_directory(
                                 display_path
                             )
                         )
+                    require_child_binds_descriptor(
+                        destination_fd,
+                        entry.name,
+                        destination_file_fd,
+                        "skill destination file",
+                    )
                 finally:
                     os.close(destination_file_fd)
             finally:
@@ -2235,47 +2414,336 @@ def _copy_skill_directory(
             fail("refusing special file in skill source: {}".format(display_path))
 
 
+def require_child_binds_descriptor(
+    directory_fd: int,
+    name: str,
+    child_fd: int,
+    label: str,
+    expected: Optional[DescriptorState] = None,
+    expected_content: Optional[bytes] = None,
+) -> DescriptorState:
+    """Require one directory entry to retain the exact open file identity."""
+    try:
+        before = os.fstat(child_fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        content = b""
+        if expected_content is not None:
+            chunks: List[bytes] = []
+            offset = 0
+            while True:
+                chunk = os.pread(child_fd, 1024 * 1024, offset)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                offset += len(chunk)
+            content = b"".join(chunks)
+        after = os.fstat(child_fd)
+        current_after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        validate_descriptor_acl(child_fd, label)
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        ) from exc
+    before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+    current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    current_after_state = (
+        current_after.st_dev,
+        current_after.st_ino,
+        current_after.st_ctime_ns,
+    )
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or not stat.S_ISREG(current.st_mode)
+        or not stat.S_ISREG(after.st_mode)
+        or before.st_uid != os.getuid()
+        or after.st_nlink != 1
+        or before_state != current_state
+        or current_state != after_state
+        or after_state != current_after_state
+        or (expected is not None and after_state != expected)
+        or (
+            expected_content is not None
+            and (after.st_size != len(expected_content) or content != expected_content)
+        )
+    ):
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        )
+    return after_state
+
+
+def require_directory_child_binds_descriptor(
+    directory_fd: int,
+    name: str,
+    child_fd: int,
+    expected: Optional[DescriptorState],
+    label: str,
+) -> DescriptorState:
+    """Require one directory entry to retain its open directory identity."""
+    try:
+        before = os.fstat(child_fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        after = os.fstat(child_fd)
+        validate_descriptor_acl(child_fd, label)
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        ) from exc
+    before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+    current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+    after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+    if (
+        not stat.S_ISDIR(before.st_mode)
+        or not stat.S_ISDIR(current.st_mode)
+        or not stat.S_ISDIR(after.st_mode)
+        or before.st_uid != os.getuid()
+        or before_state != current_state
+        or current_state != after_state
+        or (expected is not None and after_state != expected)
+    ):
+        raise SkillDestinationChangedError(
+            "{} changed while it was created; retry".format(label)
+        )
+    return after_state
+
+
+def unlink_exact_child_at(
+    directory_fd: int,
+    name: str,
+    child_fd: int,
+    expected: DescriptorState,
+    expected_content: bytes,
+) -> None:
+    """Remove only the still-bound directory entry for one open child."""
+    try:
+        before = os.fstat(child_fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        chunks: List[bytes] = []
+        offset = 0
+        while True:
+            chunk = os.pread(child_fd, 1024 * 1024, offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        after = os.fstat(child_fd)
+        current_after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        before_state = (before.st_dev, before.st_ino, before.st_ctime_ns)
+        current_state = (current.st_dev, current.st_ino, current.st_ctime_ns)
+        after_state = (after.st_dev, after.st_ino, after.st_ctime_ns)
+        current_after_state = (
+            current_after.st_dev,
+            current_after.st_ino,
+            current_after.st_ctime_ns,
+        )
+        if (
+            stat.S_ISREG(before.st_mode)
+            and stat.S_ISREG(current.st_mode)
+            and stat.S_ISREG(after.st_mode)
+            and stat.S_ISREG(current_after.st_mode)
+            and before_state == expected
+            and current_state == expected
+            and after_state == expected
+            and current_after_state == expected
+            and after.st_size == len(expected_content)
+            and b"".join(chunks) == expected_content
+        ):
+            os.unlink(name, dir_fd=directory_fd)
+            os.fsync(directory_fd)
+    except OSError:
+        return
+
+
+def atomic_create_bytes_at(
+    directory_fd: int,
+    name: str,
+    content: bytes,
+    mode: int,
+    label: str,
+) -> Tuple[int, DescriptorState]:
+    """Create a no-clobber regular file and return its still-open descriptor."""
+    if not name or name in {".", ".."} or os.sep in name:
+        fail("invalid descriptor-relative file name")
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    if not hasattr(os, "O_NOFOLLOW"):
+        fail("safe descriptor-relative file creation is unavailable")
+    flags |= os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = -1
+    committed_state: Optional[DescriptorState] = None
+    try:
+        try:
+            descriptor = os.open(name, flags, mode, dir_fd=directory_fd)
+        except FileExistsError as exc:
+            raise SkillDestinationChangedError(
+                "{} appeared while it was created; retry".format(label)
+            ) from exc
+        metadata = os.fstat(descriptor)
+        validate_descriptor_acl(descriptor, label)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or metadata.st_nlink != 1
+        ):
+            raise SkillDestinationChangedError(
+                "{} is not a private regular file".format(label)
+            )
+        os.fchmod(descriptor, mode)
+        view = memoryview(content)
+        while view:
+            written = os.write(descriptor, view)
+            if written == 0:
+                fail("could not finish writing {}".format(label))
+            view = view[written:]
+        os.fsync(descriptor)
+        committed_state = require_child_binds_descriptor(
+            directory_fd,
+            name,
+            descriptor,
+            label,
+            expected_content=content,
+        )
+        os.fsync(directory_fd)
+        return descriptor, committed_state
+    except BaseException:
+        if descriptor >= 0:
+            if committed_state is not None:
+                unlink_exact_child_at(
+                    directory_fd,
+                    name,
+                    descriptor,
+                    committed_state,
+                    content,
+                )
+            os.close(descriptor)
+        raise
+
+
+def verified_destination_digest(
+    destination_fd: int,
+    destination: Path,
+    label: str,
+) -> Tuple[str, DescriptorState]:
+    """Convert any descriptor-tree ambiguity into a preserve-only failure."""
+    try:
+        return tree_digest_fd(destination_fd, destination, label)
+    except SkillDestinationChangedError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise SkillDestinationChangedError(
+            "{} changed while it was verified; retry".format(label)
+        ) from exc
+
+
 def copy_skill_tree(
     source_root: Path,
     destination: Path,
     expected_source_state: DirectoryState,
     destination_created: Optional[Callable[[Tuple[int, int]], None]] = None,
-) -> None:
-    """Copy a stable regular-file tree without ever following a source symlink."""
+    marker_content: Optional[bytes] = None,
+) -> Tuple[str, DescriptorState]:
+    """Copy and finalize a skill while retaining its root descriptor."""
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         fail("safe skill copying is unavailable on this platform")
     require_skill_source_state(source_root, expected_source_state)
     source_fd = os.open(str(source_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    destination_fd = -1
     try:
         source_metadata = os.fstat(source_fd)
         validate_descriptor_acl(source_fd, "skill source")
         if (source_metadata.st_dev, source_metadata.st_ino) != expected_source_state[0]:
             fail("skill source changed after preflight; retry")
         destination.mkdir()
-        destination_identity = file_identity(destination)
+        destination_metadata = os.lstat(destination)
+        destination_identity = (
+            destination_metadata.st_dev,
+            destination_metadata.st_ino,
+        )
         destination_fd = os.open(
             str(destination), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         )
+        opened_destination = os.fstat(destination_fd)
+        validate_descriptor_acl(destination_fd, "skill destination")
+        if (
+            opened_destination.st_dev,
+            opened_destination.st_ino,
+        ) != destination_identity or (
+            opened_destination.st_ctime_ns != destination_metadata.st_ctime_ns
+        ):
+            raise SkillDestinationChangedError(
+                "skill destination changed while starting copy; retry"
+            )
+        if destination_created is not None:
+            destination_created(destination_identity)
+        os.fchmod(destination_fd, stat.S_IMODE(source_metadata.st_mode))
+        _copy_skill_directory(source_fd, destination_fd, source_root, Path())
+        require_skill_source_state(source_root, expected_source_state)
+        copied_digest, copied_state = verified_destination_digest(
+            destination_fd, destination, "copied skill"
+        )
+        if copied_digest != expected_source_state[1]:
+            raise SkillDestinationChangedError(
+                "copied skill does not match the preflighted source; retry"
+            )
+        require_path_binds_descriptor(
+            destination,
+            destination_fd,
+            copied_state,
+            "skill destination",
+        )
+        if marker_content is None:
+            return copied_digest, copied_state
+
+        marker_name = ".codex-tmux-session-manager-installed"
+        marker_fd, marker_state = atomic_create_bytes_at(
+            destination_fd, marker_name, marker_content, 0o600, "skill marker"
+        )
+        marker_committed = False
         try:
-            opened_destination = os.fstat(destination_fd)
-            validate_descriptor_acl(destination_fd, "skill destination")
-            if (
-                opened_destination.st_dev,
-                opened_destination.st_ino,
-            ) != destination_identity:
-                fail("skill destination changed while starting copy; retry")
-            if destination_created is not None:
-                destination_created(destination_identity)
-            os.fchmod(destination_fd, stat.S_IMODE(source_metadata.st_mode))
-            _copy_skill_directory(source_fd, destination_fd, source_root, Path())
+            require_child_binds_descriptor(
+                destination_fd,
+                marker_name,
+                marker_fd,
+                "skill marker",
+                marker_state,
+                marker_content,
+            )
+            require_path_binds_descriptor(
+                destination, destination_fd, None, "skill destination"
+            )
+            final_digest, final_state = verified_destination_digest(
+                destination_fd, destination, "installed skill"
+            )
+            require_child_binds_descriptor(
+                destination_fd,
+                marker_name,
+                marker_fd,
+                "skill marker",
+                marker_state,
+                marker_content,
+            )
+            require_path_binds_descriptor(
+                destination,
+                destination_fd,
+                final_state,
+                "skill destination",
+            )
+            marker_committed = True
+            return final_digest, final_state
         finally:
-            os.close(destination_fd)
+            if not marker_committed:
+                unlink_exact_child_at(
+                    destination_fd,
+                    marker_name,
+                    marker_fd,
+                    marker_state,
+                    marker_content,
+                )
+            os.close(marker_fd)
     finally:
+        if destination_fd >= 0:
+            os.close(destination_fd)
         os.close(source_fd)
-    require_skill_source_state(source_root, expected_source_state)
-    copied_digest = tree_digest(destination, "copied skill")
-    if copied_digest != expected_source_state[1]:
-        fail("copied skill does not match the preflighted source; retry")
 
 
 def legacy_manager_digests() -> set[str]:
@@ -2716,7 +3184,7 @@ def install_skill(
     source_state: DirectoryState,
     rollback: Optional[Rollback] = None,
     expected_state: Optional[DirectoryState] = None,
-) -> None:
+) -> Optional[str]:
     require_skill_source_state(source_root, source_state)
     if destination == source_root:
         print(
@@ -2726,13 +3194,13 @@ def install_skill(
                 )
             )
         )
-        return
+        return None
     if dry_run:
         require_optional_directory_state(
             destination, expected_state, "skill destination"
         )
         print(terminal_safe("would install skill to {}".format(destination)))
-        return
+        return None
     ensure_directory(destination.parent, "CODEX_HOME/skills")
     require_optional_directory_state(destination, expected_state, "skill destination")
     if expected_state is not None:
@@ -2744,18 +3212,38 @@ def install_skill(
             rollback.register_deleted(destination)
     else:
         require_optional_directory_state(destination, None, "skill destination")
-    register_created = (
-        (lambda identity: rollback.register_created(destination, identity))
-        if rollback is not None
-        else None
-    )
-    copy_skill_tree(source_root, destination, source_state, register_created)
-    atomic_create_bytes(
-        destination / ".codex-tmux-session-manager-installed",
-        "{}\n".format(scoped_marker(TOOL, manager_id)).encode("utf-8"),
-        0o600,
-        "skill marker",
-    )
+    destination_opened = False
+
+    def register_created(identity: Tuple[int, int]) -> None:
+        nonlocal destination_opened
+        destination_opened = True
+        if rollback is not None:
+            rollback.register_created(destination, identity)
+
+    try:
+        installed_digest, final_state = copy_skill_tree(
+            source_root,
+            destination,
+            source_state,
+            register_created if rollback is not None else None,
+            "{}\n".format(scoped_marker(TOOL, manager_id)).encode("utf-8"),
+        )
+    except BaseException:
+        if rollback is not None and destination_opened:
+            rollback.preserve(destination)
+        raise
+    if rollback is not None:
+        rollback.register_created(
+            destination,
+            (final_state[0], final_state[1]),
+            ctime_ns=final_state[2],
+        )
+        # Once a descriptor-verified skill tree has been published, a later
+        # transaction failure cannot prove that no nested entry was edited by
+        # another process. Preserve the tree and retain recovery data instead
+        # of recursively deleting potentially foreign content.
+        rollback.preserve(destination)
+    return installed_digest
 
 
 def account_identity(codex_home: Path, config_dir: Path) -> Dict[str, object]:
@@ -3441,7 +3929,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     backup_state,
                 )
                 if skill_path is not None:
-                    install_skill(
+                    installed_skill_digest = install_skill(
                         skill_source_root,
                         skill_path,
                         manager_id,
@@ -3450,7 +3938,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         rollback,
                         skill_state,
                     )
-                    config["skill_tree_sha256"] = tree_digest(skill_path)
+                    if installed_skill_digest is None:
+                        fail("installed skill digest is unavailable")
+                    config["skill_tree_sha256"] = installed_skill_digest
                     config_content = (
                         json.dumps(config, indent=2, sort_keys=True) + "\n"
                     ).encode("utf-8")
