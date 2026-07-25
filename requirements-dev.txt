@@ -1,6 +1,6 @@
 # Exact, Python 3.9- and 3.14-compatible CI quality tools.
 coverage==7.10.7
 mypy==1.17.1
-ruff==0.12.11
+ruff==0.16.0
 shellcheck-py==0.10.0.1
 yamllint==1.37.1
